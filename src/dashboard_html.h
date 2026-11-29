@@ -229,16 +229,23 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
     <div>9M2PJU ESP32-C3 AdBlocker &middot; <a href="https://github.com/Lakkanna/9M2PJU-ESP32-C3-AdBlocker" target="_blank" rel="noopener">GitHub</a> &middot; <a href="https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/" target="_blank" rel="noopener">Web Flasher</a></div>
   </footer>
 </div><script>
-let T='';
+let T='',BUSY=0,PN=0;
+// The board serves one request at a time. Poll one request after the other
+// (never a new one while the last is still waiting), give up on a poll
+// after 8 s, and stop polling while a long action (flash, fetch, update
+// check) runs, so requests don't pile up and hold the board's few sockets.
+function busy(on){BUSY=Math.max(0,BUSY+(on?1:-1))}
+function getJ(u){let c=new AbortController(),t=setTimeout(()=>c.abort(),8000);return fetch(u,{signal:c.signal}).then(r=>r.json()).finally(()=>clearTimeout(t))}
+async function poll(){if(!BUSY&&!document.hidden){try{await load()}catch(_){}if(PN++%3==0){try{await loadHealth()}catch(_){}}}setTimeout(poll,3000)}
 function fmt(n){return n.toLocaleString()}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function H(){if(!T)alert('Still connecting to the board. Wait until the numbers at the top appear, then try again.');return {'X-CSRF-Token':T}}
-async function load(){let s=await(await fetch('/stats.json')).json();
+async function load(){let s=await getJ('/stats.json');
 if(s.token)T=s.token;
 host.textContent='@ '+s.ip;
 if(s.version)fwver.textContent='v'+s.version;
 sys.innerHTML=[['Total blocked',fmt(s.blocked),'b'],['Total allowed',fmt(s.allowed),'a'],['Blocklist',fmt(s.domains)+' domains',''],
-['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.3')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
+['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.4')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
 ['FS',s.fstotal?Math.round(s.fsused/1024)+' / '+Math.round(s.fstotal/1024)+' KB':'—',''],
 ['Clients',s.clients.length,''],['Pending',s.pending||0,''],['Bloom',s.bloom||'off',''],
 ['Blocklist sig',(s.blsig||'unverified')+(s.sigreq?' (required)':''),''],
@@ -267,32 +274,33 @@ fwota.style.display=s.single_app?'none':'';fwf.style.display=s.single_app?'none'
 if(document.activeElement!=txsel && s.txpower)txsel.value=s.txpower;}
 function addDom(){let d=dom.value.trim();if(d){fetch('/addblock?d='+encodeURIComponent(d),{headers:H()}).then(()=>{dom.value='';load()})}}
 function saveUpd(){let u=uurl.value.trim();if(u&&u.indexOf('://')<0)u='https://'+u;fetch('/setupdate?u='+encodeURIComponent(u)+'&h='+(parseInt(uiv.value)||24)+'&a='+uauto.value+'&hr='+uhr.value,{headers:H()}).then(load)}
-function fetchNow(){ustat.textContent='fetching...';fetch('/fetchnow',{headers:H()}).then(r=>r.text()).then(t=>{ustat.textContent=t;load()})}
+function fetchNow(){busy(1);ustat.textContent='fetching... (up to a minute)';fetch('/fetchnow',{headers:H()}).then(r=>r.text()).then(t=>{ustat.textContent=t}).catch(()=>{ustat.textContent='no answer from the board'}).finally(()=>busy(0))}
 function toggleDhcp(){fetch('/dhcp',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function toggleCname(){fetch('/cname',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function pauseBlock(s){fetch('/pause?s='+s,{headers:H()}).then(load)}
 function resumeBlock(){fetch('/resume',{headers:H()}).then(load)}
 function toggleFwAuto(){fetch('/fwauto',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
-function fwCheck(){fwinfo.textContent='checking... (if a new version installs, the board restarts in about a minute)';fetch('/fwcheck',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;setTimeout(load,1500)}).catch(()=>{fwinfo.textContent='board is restarting with the new firmware...'})}
+function fwCheck(){busy(1);fwinfo.textContent='checking... (if a new version installs, the board restarts in about a minute)';fetch('/fwcheck',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;busy(0)}).catch(()=>{fwinfo.textContent='board is restarting with the new firmware... this page reconnects by itself';setTimeout(()=>busy(0),20000)})}
 function toggleSigReq(){fetch('/sigrequire',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function saveWifi(){let s=wssid.value.trim(),p=wpass.value.trim();if(!s){wmsg.textContent='enter SSID';return}
 wmsg.textContent='saving...';fetch('/setwifi',{method:'POST',headers:Object.assign({'Content-Type':'application/x-www-form-urlencoded'},H()),body:'ssid='+encodeURIComponent(s)+'&pass='+encodeURIComponent(p)}).then(r=>r.text()).then(t=>{wmsg.textContent=t;})}
 function saveTxPower(){let p=txsel.value;txmsg.textContent='saving...';fetch('/settxpower?p='+encodeURIComponent(p),{headers:H()}).then(r=>r.text()).then(t=>{txmsg.textContent=t;setTimeout(()=>{txmsg.textContent='';load()},1000)})}
-fwf.onsubmit=async e=>{e.preventDefault();let f=fwb.files[0];if(!f)return;fwmsg.textContent='flashing '+(f.size/1048576).toFixed(2)+' MB...';
+fwf.onsubmit=async e=>{e.preventDefault();let f=fwb.files[0];if(!f)return;busy(1);fwmsg.textContent='flashing '+(f.size/1048576).toFixed(2)+' MB... (about 30-60 s, keep this page open)';
 let fd=new FormData();fd.append('f',f);
-try{let r=await fetch('/update',{method:'POST',headers:H(),body:fd});let txt=await r.text();fwmsg.textContent=r.ok?txt:'failed: '+txt;}
-catch(err){fwmsg.textContent='err: '+err.message;}};
-upf.onsubmit=async e=>{e.preventDefault();let f=blf.files[0];if(!f)return;
+try{let r=await fetch('/update',{method:'POST',headers:H(),body:fd});let txt=await r.text();fwmsg.textContent=r.ok?txt+' (page reconnects in ~20 s)':'failed: '+txt;}
+catch(err){fwmsg.textContent='err: '+err.message;}
+setTimeout(()=>busy(0),20000)};
+upf.onsubmit=async e=>{e.preventDefault();let f=blf.files[0];if(!f)return;busy(1);
 upmsg.textContent='uploading '+(f.size/1048576).toFixed(2)+' MB...';
 let fd=new FormData();fd.append('f',f);let g=sgf.files[0];if(g)fd.append('g',g);
 try{let r=await fetch('/upload',{method:'POST',headers:H(),body:fd});upmsg.textContent=r.ok?await r.text():'failed: '+await r.text();}
 catch(_){upmsg.textContent='upload failed';}
-blf.value='';sgf.value='';setTimeout(load,600);};
+blf.value='';sgf.value='';busy(0);};
 let HJ=null;
 const GY=/google|youtube|gstatic|ggpht|ytimg|googlevideo|googleapis|gvt1|gvt2|doubleclick|youtu\.be/;
 function nm(d){return GY.test(d)?`<span class=hl>${esc(d)}</span>`:esc(d)}
 function dur(s){s=Math.floor(s);let d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+(h?h+'h ':'')+m+'m'}
-function loadHealth(){fetch('/health.json').then(r=>r.json()).then(h=>{HJ=h;
+function loadHealth(){return getJ('/health.json').then(h=>{HJ=h;
 let w=[];
 if(h.reset&&h.reset!='power on'&&h.reset!='software restart'&&h.reset!='USB reset')w.push(`The board restarted by itself (${esc(h.reset)}). The first event below says what it was doing.`);
 if(h.wifiDrops)w.push(`Wi-Fi dropped ${h.wifiDrops} time(s), last because: ${esc(h.wifiReason)}. Every site fails until it reconnects. Move the board nearer the router or raise TX power.`);
@@ -315,7 +323,7 @@ hblk.innerHTML=h.blockedRecent.map(e=>`<div><span class=t>${esc(e.t)}</span>${nm
 }).catch(()=>{hverdict.innerHTML='<div class=warn>Could not read health data.</div>'})}
 function dlReport(){if(!HJ)return;let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(HJ,null,1)],{type:'application/json'}));a.download='c3adblock-health.json';document.body.appendChild(a);a.click();a.remove()}
 function clearHealth(){if(confirm('Clear the health counters and logs?'))fetch('/healthreset',{headers:H()}).then(loadHealth)}
-load();setInterval(load,3000);loadHealth();setInterval(loadHealth,10000);
+poll();
 </script></body></html>)HTML";
 
 const char PORTAL_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">

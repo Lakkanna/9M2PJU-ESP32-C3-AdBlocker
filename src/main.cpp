@@ -88,7 +88,7 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.3";
+static const char* FIRMWARE_VERSION = "1.4.4";
 static const String DASHBOARD_ETAG = String("c3adb-v") + FIRMWARE_VERSION;
 
 // ---- WiFi TX power & thermal configuration ----
