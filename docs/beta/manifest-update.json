@@ -1,0 +1,14 @@
+{
+  "name": "C3 AdBlocker (Lakshya edition) - testing - update, keep settings",
+  "version": "1.4.5 build 25",
+  "new_install_prompt_erase": false,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C3",
+      "parts": [
+        { "path": "boot_app0.bin", "offset": 57344 },
+        { "path": "firmware.bin", "offset": 65536 }
+      ]
+    }
+  ]
+}
