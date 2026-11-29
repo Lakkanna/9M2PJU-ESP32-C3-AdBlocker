@@ -60,7 +60,14 @@ code{background:#21262d;border-radius:4px;padding:2px 6px;font-size:13px}
 </div>
 
 <div class="flash-box">
-<p><b>Go back to the previous version (v1.4.0)</b> if the latest one misbehaves on your board. If the board keeps restarting, hold its <b>BOOT</b> button while plugging in the USB cable, then click.</p>
+<p><b>Testing version</b> (newest build, for trying changes on your own board before releasing them to everyone)</p>
+<esp-web-install-button manifest="beta/manifest.json"><button slot="activate" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:10px 18px;font-size:14px;cursor:pointer">Testing, fresh install</button></esp-web-install-button>
+<esp-web-install-button manifest="beta/manifest-update.json"><button slot="activate" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:10px 18px;font-size:14px;cursor:pointer;margin-left:8px">Testing, keep settings</button></esp-web-install-button>
+<p>Boards set to the Testing channel on their dashboard get these builds over Wi-Fi by themselves.</p>
+</div>
+
+<div class="flash-box">
+<p><b>Go back to the previous released version</b> if the latest one misbehaves on your board. If the board keeps restarting, hold its <b>BOOT</b> button while plugging in the USB cable, then click.</p>
 <esp-web-install-button manifest="previous/manifest-update.json"><button slot="activate" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:10px 18px;font-size:14px;cursor:pointer">Previous version, keep settings</button></esp-web-install-button>
 <esp-web-install-button manifest="previous/manifest.json"><button slot="activate" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:10px 18px;font-size:14px;cursor:pointer;margin-left:8px">Previous version, fresh install</button></esp-web-install-button>
 </div>

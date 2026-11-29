@@ -1,0 +1,76 @@
+name: Roll back everyone
+
+# Emergency undo of "Release to everyone": run by hand (Actions -> "Roll back
+# everyone" -> Run workflow). Swaps the stable and previous releases and
+# marks the restored one "force", so boards on Stable install it even though
+# its version is older. Runs again = swaps back (roll forward).
+# Single boards can also roll back from their dashboard.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type ROLLBACK to put the previous stable version back on every board'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware-release
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check confirmation
+        if: github.event.inputs.confirm != 'ROLLBACK'
+        run: |
+          echo "::error::Type ROLLBACK (capitals) in the confirm box to run this."
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Swap stable and previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p cur prev
+          gh release download firmware -D cur -p 'firmware*'
+          gh release download firmware-prev -D prev -p 'firmware*'
+          python3 - <<'PY'
+          import json
+          for d, force in (('prev', True), ('cur', False)):
+              j = json.load(open(f'{d}/firmware.json'))
+              j.pop('force', None)
+              if force:
+                  j['force'] = True
+              json.dump(j, open(f'{d}/firmware.json', 'w'))
+          PY
+          gh release upload firmware prev/firmware.bin prev/firmware.bin.sig --clobber
+          gh release upload firmware prev/firmware.json --clobber
+          gh release upload firmware-prev cur/firmware.bin cur/firmware.bin.sig --clobber
+          gh release upload firmware-prev cur/firmware.json --clobber
+          echo "stable is now: $(cat prev/firmware.json)"
+
+      - name: Swap the flasher page files
+        run: |
+          set -e
+          [ -f docs/previous/firmware.bin ] || { echo "::warning::no docs/previous flasher files"; exit 0; }
+          mkdir -p swap
+          for f in bootloader.bin partitions.bin boot_app0.bin firmware.bin blocklist-fs.bin full-flash.bin manifest.json manifest-update.json; do
+            [ -f "docs/$f" ] && cp "docs/$f" "swap/$f" || true
+            [ -f "docs/previous/$f" ] && cp "docs/previous/$f" "docs/$f" || true
+            [ -f "swap/$f" ] && cp "swap/$f" "docs/previous/$f" || true
+          done
+          sed -i 's/"name": "Previous: /"name": "/' docs/manifest*.json || true
+          sed -i 's/"name": "\([^"]*\)"/"name": "Previous: \1"/; s/"name": "Previous: Previous: /"name": "Previous: /' docs/previous/manifest*.json || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898713+github-actions[bot]@users.noreply.github.com"
+          git add docs/
+          git diff --cached --quiet || git commit -m "Roll back everyone: flasher page swapped with previous"
+          git push origin main

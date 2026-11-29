@@ -88,7 +88,12 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.4";
+static const char* FIRMWARE_VERSION = "1.4.5";
+// CI build number (GitHub run number), so every build of the same version is
+// still "newer" for boards on the testing channel. 0 for local builds.
+#ifndef FW_BUILD
+#define FW_BUILD 0
+#endif
 static const String DASHBOARD_ETAG = String("c3adb-v") + FIRMWARE_VERSION;
 
 // ---- WiFi TX power & thermal configuration ----
@@ -306,7 +311,7 @@ static void pinOwnDns() {
 static bool inUpdateWindow();
 
 // ---- forward declarations ----
-extern bool fwAutoUpdate;
+extern bool fwAutoUpdate, fwBeta;
 extern String fwStatus, fwAvailable;
 WebServer web(80);
 static const char* COLLECTED_HEADERS[] = {"Authorization", "If-None-Match", "Origin", "Referer", "X-CSRF-Token"};
@@ -1341,7 +1346,8 @@ static void handleStats() {
   size_t fsTotal = LittleFS.totalBytes();
   size_t fsUsed = LittleFS.usedBytes();
 
-  String j = "{\"version\":\"" + String(FIRMWARE_VERSION) + "\"" +
+  String j = "{\"version\":\"" + String(FIRMWARE_VERSION) + "\",\"build\":" + String(FW_BUILD) +
+             ",\"fwchan\":\"" + (fwBeta ? "beta" : "stable") + "\"" +
              ",\"single_app\":" +
 #ifdef SINGLE_APP
              "true"
@@ -2418,7 +2424,19 @@ static void handleFwUpload() {
 // and restarts. The new firmware is on trial until it has Wi-Fi and has
 // answered lookups for 2 minutes; if it can't (no Wi-Fi, keeps crashing),
 // the board switches back to the previous firmware and skips that version.
-static const char* FW_REL = "https://github.com/Lakkanna/9M2PJU-ESP32-C3-AdBlocker/releases/download/firmware/";
+// Releases on GitHub:
+//   firmware-beta  every build of main ("Testing" channel)
+//   firmware       what everyone runs ("Stable", the default); set by the
+//                  "Release to everyone" workflow, which copies the tested
+//                  testing build here unchanged
+//   firmware-prev  the stable version before that ("Roll back" button)
+static const char* FW_REL_BASE = "https://github.com/Lakkanna/9M2PJU-ESP32-C3-AdBlocker/releases/download/";
+bool fwBeta = false;
+static String fwRelOverride;  // set only for a rollback
+static String fwRel() {
+  if (fwRelOverride.length()) return String(FW_REL_BASE) + fwRelOverride;
+  return String(FW_REL_BASE) + (fwBeta ? "firmware-beta/" : "firmware/");
+}
 bool fwAutoUpdate = true;
 String fwStatus = "not checked yet", fwAvailable = "";
 static uint32_t lastFwCheckMs = 0;
@@ -2430,12 +2448,15 @@ static void loadFwCfg() {
   if (!f) return;
   String v = f.readStringUntil('\n'); v.trim();
   fwAutoUpdate = v != "0";
+  String ch = f.readStringUntil('\n'); ch.trim();
+  fwBeta = ch == "beta";
   f.close();
 }
 static void saveFwCfg() {
   File f = LittleFS.open("/fwupd.cfg", "w");
   if (!f) return;
   f.println(fwAutoUpdate ? "1" : "0");
+  f.println(fwBeta ? "beta" : "stable");
   f.close();
 }
 // "1.3.10" > "1.3.9"
@@ -2541,7 +2562,7 @@ static bool fwGetSmall(const String& url, String& out, uint8_t* bin = nullptr, s
 
 static void fwRollback(const char* why) {
   const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
-  String ver = FIRMWARE_VERSION;
+  String ver = String(FIRMWARE_VERSION) + "+" + String(FW_BUILD);
   File f = LittleFS.open("/fwbad.cfg", "w");
   if (f) { f.println(ver); f.close(); }
   LittleFS.remove("/fwtrial.cfg");
@@ -2564,7 +2585,7 @@ static void fwTrialBoot() {
   if (f) { f.println(from); f.println(boots); f.close(); }
   fwTrial = true;
   fwTrialStartMs = millis();
-  diagLog("New firmware v%s on trial (boot %d), came from v%s", FIRMWARE_VERSION, boots, from.c_str());
+  diagLog("New firmware v%s build %d on trial (boot %d), came from v%s", FIRMWARE_VERSION, FW_BUILD, boots, from.c_str());
 }
 static void fwTrialTick() {
   if (!fwTrial) return;
@@ -2572,14 +2593,14 @@ static void fwTrialTick() {
   if (WiFi.status() == WL_CONNECTED && age > 120000UL && (dAnswered[0] + dAnswered[1]) > 0) {
     LittleFS.remove("/fwtrial.cfg");
     fwTrial = false;
-    diagLog("Firmware v%s confirmed working", FIRMWARE_VERSION);
+    diagLog("Firmware v%s build %d confirmed working", FIRMWARE_VERSION, FW_BUILD);
   } else if (age > 600000UL && WiFi.status() != WL_CONNECTED) {
     fwRollback("no Wi-Fi for 10 minutes on new firmware");
   }
 }
 
 // Returns true only when a new firmware was installed (the caller restarts).
-static bool fwCheckAndInstall(bool force) {
+static bool fwCheckAndInstall(bool force, bool allowOlder = false) {
   if (WiFi.status() != WL_CONNECTED) { fwStatus = "no Wi-Fi"; return false; }
   const char* prevTask = curTask;
   setTask("firmware check");
@@ -2588,12 +2609,23 @@ static bool fwCheckAndInstall(bool force) {
   bool installed = false;
   String info;
   do {
-    if (!fwGetSmall(String(FW_REL) + "firmware.json", info)) break;
+    if (!fwGetSmall(fwRel() + "firmware.json", info)) break;
     String ver = jsonField(info, "version");
     long size = jsonField(info, "size").toInt();
     if (!ver.length() || size <= 0) { fwStatus = "bad firmware.json"; break; }
-    fwAvailable = ver;
-    if (cmpVersion(ver, FIRMWARE_VERSION) <= 0) { fwStatus = "up to date (v" + String(FIRMWARE_VERSION) + ")"; break; }
+    long build = jsonField(info, "build").toInt();
+    fwAvailable = ver + (build ? " build " + String(build) : String("")) + (fwBeta ? " (testing)" : "");
+    int cv = cmpVersion(ver, FIRMWARE_VERSION);
+    // "force" in firmware.json = a rollback published for everyone: install
+    // it even though it is older, as long as it differs from this one.
+    bool older = cv < 0 || (cv == 0 && build < FW_BUILD);
+    bool same = cv == 0 && build == FW_BUILD;
+    bool takeOlder = allowOlder || jsonField(info, "force") == "true";
+    if (same || (older && !takeOlder)) {
+      fwStatus = "up to date (v" + String(FIRMWARE_VERSION) + " build " + String(FW_BUILD) + ")";
+      break;
+    }
+    ver = ver + "+" + String(build);
     File bf = LittleFS.open("/fwbad.cfg", "r");
     String bad = bf ? bf.readStringUntil('\n') : String(""); if (bf) bf.close(); bad.trim();
     if (!force && bad == ver) { fwStatus = "v" + ver + " skipped (it failed before)"; break; }
@@ -2602,10 +2634,10 @@ static bool fwCheckAndInstall(bool force) {
 
     // Signature first: it's tiny, and without a good one we stop here.
     uint8_t sig[MAX_SIG_SIZE]; size_t slen = 0; String dummy;
-    if (!fwGetSmall(String(FW_REL) + "firmware.bin.sig", dummy, sig, &slen, MAX_SIG_SIZE)) break;
+    if (!fwGetSmall(fwRel() + "firmware.bin.sig", dummy, sig, &slen, MAX_SIG_SIZE)) break;
 
     WiFiClientSecure cs; HTTPClient http;
-    int code = fwGet(http, cs, String(FW_REL) + "firmware.bin");
+    int code = fwGet(http, cs, fwRel() + "firmware.bin");
     if (code != 200) { fwStatus = "firmware download failed: HTTP " + httpErrStr(code); break; }
     if (http.getSize() != size) { http.end(); fwStatus = "size mismatch (release still uploading?)"; break; }
     if (!Update.begin(size)) { http.end(); fwStatus = "can't start update (error " + String(Update.getError()) + ")"; break; }
@@ -2660,7 +2692,7 @@ static bool fwCheckAndInstall(bool force) {
     if (!Update.end(true)) { fwStatus = "install failed (error " + String(Update.getError()) + ")"; break; }
     const esp_partition_t* running = esp_ota_get_running_partition();
     File tf = LittleFS.open("/fwtrial.cfg", "w");
-    if (tf) { tf.println(FIRMWARE_VERSION); tf.println(0); tf.close(); (void)running; }
+    if (tf) { tf.println(String(FIRMWARE_VERSION) + "+" + String(FW_BUILD)); tf.println(0); tf.close(); (void)running; }
     LittleFS.remove("/fwbad.cfg");
     fwStatus = "installed v" + ver + ", restarting";
     diagLog("Firmware v%s installed, restarting", ver.c_str());
@@ -2674,7 +2706,7 @@ static bool fwCheckAndInstall(bool force) {
 #else
 static void fwTrialBoot() {}
 static void fwTrialTick() {}
-static bool fwCheckAndInstall(bool) { fwStatus = "this board needs a USB flash for firmware updates"; return false; }
+static bool fwCheckAndInstall(bool, bool = false) { fwStatus = "this board needs a USB flash for firmware updates"; return false; }
 #endif
 
 static void handleFwCheck() {
@@ -2683,6 +2715,25 @@ static void handleFwCheck() {
   bool ok = fwCheckAndInstall(true);
   web.send(200, "text/plain", fwStatus);
   if (ok) { delay(500); ESP.restart(); }
+}
+// Install the previous stable version (firmware-prev), even though older.
+static void handleFwRollback() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  fwRelOverride = "firmware-prev/";
+  bool ok = fwCheckAndInstall(true, true);
+  fwRelOverride = "";
+  if (ok) diagLog("Rolled back to the previous version on request");
+  web.send(200, "text/plain", ok ? fwStatus : "rollback: " + fwStatus);
+  if (ok) { delay(500); ESP.restart(); }
+}
+static void handleFwChannel() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  fwBeta = web.arg("c") == "beta";
+  saveFwCfg();
+  diagLog("Firmware channel: %s", fwBeta ? "testing (beta)" : "stable");
+  web.send(200, "text/plain", fwBeta ? "Testing channel: this board gets every new build" : "Stable channel: only released versions");
 }
 static void handleFwAuto() {
   if (!checkAuth()) { requireAuth(); return; }
@@ -3010,6 +3061,8 @@ void setup() {
   web.on("/healthreset", handleHealthReset);
   web.on("/fwcheck", handleFwCheck);
   web.on("/fwauto", handleFwAuto);
+  web.on("/fwchannel", handleFwChannel);
+  web.on("/fwrollback", handleFwRollback);
   web.on("/pause", handlePause);
   web.on("/resume", handleResume);
   web.on("/ban", handleBan);

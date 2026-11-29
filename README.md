@@ -33,6 +33,15 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.5**: testing and stable firmware. Every merge to `main` publishes a
+  signed **testing** build (`firmware-beta` release, flasher under
+  `docs/beta/`) for boards set to Testing. The **Release to everyone**
+  workflow (run by hand) copies that tested build unchanged to the stable
+  `firmware` release and the main flasher page, keeping the old stable as
+  `firmware-prev` / `docs/previous/`. **Roll back everyone** swaps them back
+  (marked "force" so boards accept the older version); each board's dashboard
+  also has a Roll back button. Builds carry the CI run number, so a new build
+  of the same version still counts as newer.
 - **v1.4.4**: dashboard polls one request at a time (stats every 3 s, health
   every 9 s), drops a poll after 8 s, pauses while the tab is hidden, and
   stops polling during flash/fetch/update checks, so requests no longer pile

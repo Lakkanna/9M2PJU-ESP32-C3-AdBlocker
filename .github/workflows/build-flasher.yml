@@ -1,13 +1,19 @@
 name: Build firmware + web flasher
 
-# Builds the over-the-air firmware (env:c3-ota) with today's home list and
-# commits the web-flasher files to docs/ on the same branch, so GitHub Pages
-# (Settings -> Pages -> main /docs) serves a one-click browser flasher:
-#   https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/
-# On main, docs/build-status.txt records the result (and the error tail on
-# failure); on other branches the build only checks that everything compiles.
-# On main it also signs firmware.bin with the FIRMWARE_SIGN_KEY secret and
-# publishes it on the "firmware" release, where boards pick it up over Wi-Fi.
+# Builds the over-the-air firmware (env:c3-ota) with today's home list.
+#
+#   push/merge to main -> signs it and publishes it as the TESTING build:
+#                         "firmware-beta" release + flasher files in
+#                         docs/beta/. Only boards set to "Testing" get it.
+#   other branches     -> build only, to check everything compiles.
+#
+# Nothing here reaches everyone's boards. That only happens when you run the
+# "Release to everyone" workflow (promote-firmware.yml), which copies the
+# tested build unchanged to the stable "firmware" release.
+#
+# Each build carries the run number (FW_BUILD), so a new build of the same
+# version still counts as newer for boards on the testing channel.
+# GitHub Pages (main /docs) serves https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/
 
 on:
   push:
@@ -17,6 +23,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-flasher-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -31,9 +41,22 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio cryptography
 
+      - name: Pick channel
+        id: ch
+        run: |
+          VER=$(grep -oP 'FIRMWARE_VERSION = "\K[^"]+' src/main.cpp)
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "channel=beta" >> $GITHUB_OUTPUT; echo "release=firmware-beta" >> $GITHUB_OUTPUT; echo "docs=docs/beta" >> $GITHUB_OUTPUT
+          else
+            echo "channel=none" >> $GITHUB_OUTPUT; echo "release=" >> $GITHUB_OUTPUT; echo "docs=docs/beta" >> $GITHUB_OUTPUT
+          fi
+          echo "version=$VER" >> $GITHUB_OUTPUT
+
       - name: Build
         id: build
         continue-on-error: true
+        env:
+          PLATFORMIO_BUILD_FLAGS: -DFW_BUILD=${{ github.run_number }}
         run: |
           set -o pipefail
           cp src/secrets.example.h src/secrets.h
@@ -48,23 +71,29 @@ jobs:
 
       - name: Prepare flasher files
         if: steps.build.outcome == 'success'
+        env:
+          D: ${{ steps.ch.outputs.docs }}
+          VER: ${{ steps.ch.outputs.version }}
+          CH: ${{ steps.ch.outputs.channel }}
         run: |
           B=.pio/build/c3-ota
-          cp $B/bootloader.bin $B/partitions.bin $B/firmware.bin docs/
-          cp $B/littlefs.bin docs/blocklist-fs.bin
-          cp "$(find ~/.platformio/packages -name boot_app0.bin | head -1)" docs/boot_app0.bin
+          mkdir -p "$D"
+          cp $B/bootloader.bin $B/partitions.bin $B/firmware.bin "$D/"
+          cp $B/littlefs.bin "$D/blocklist-fs.bin"
+          cp "$(find ~/.platformio/packages -name boot_app0.bin | head -1)" "$D/boot_app0.bin"
           ESPTOOL=$(find ~/.platformio/packages -name esptool.py -path '*tool-esptoolpy*' | head -1)
           # Offsets match partitions-ota.csv (otadata 0xe000, app0 0x10000, LittleFS 0x290000)
-          python3 "$ESPTOOL" --chip esp32c3 merge_bin -o docs/full-flash.bin \
+          python3 "$ESPTOOL" --chip esp32c3 merge_bin -o "$D/full-flash.bin" \
             --flash_mode dio --flash_size 4MB \
-            0x0 docs/bootloader.bin 0x8000 docs/partitions.bin 0xe000 docs/boot_app0.bin \
-            0x10000 docs/firmware.bin 0x290000 docs/blocklist-fs.bin
-          VER=$(grep -oP 'FIRMWARE_VERSION = "\K[^"]+' src/main.cpp)
+            0x0 "$D/bootloader.bin" 0x8000 "$D/partitions.bin" 0xe000 "$D/boot_app0.bin" \
+            0x10000 "$D/firmware.bin" 0x290000 "$D/blocklist-fs.bin"
+          LABEL="C3 AdBlocker (Lakshya edition)"; [ "$CH" = stable ] || LABEL="$LABEL - testing"
+          BUILDNO=${{ github.run_number }}
           # Fresh install: everything (erase first).
-          cat > docs/manifest.json <<JSON
+          cat > "$D/manifest.json" <<JSON
           {
-            "name": "C3 AdBlocker (Lakshya edition)",
-            "version": "$VER",
+            "name": "$LABEL",
+            "version": "$VER build $BUILDNO",
             "new_install_prompt_erase": true,
             "builds": [
               {
@@ -80,13 +109,12 @@ jobs:
             ]
           }
           JSON
-          # Update only (boards already on the Wi-Fi-update layout): firmware
-          # into slot 0 + reset the slot selector; Wi-Fi, password and
-          # custom domains stay.
-          cat > docs/manifest-update.json <<JSON
+          # Update only: firmware into slot 0 + reset the slot selector;
+          # Wi-Fi, password and custom domains stay.
+          cat > "$D/manifest-update.json" <<JSON
           {
-            "name": "C3 AdBlocker (Lakshya edition) - update, keep settings",
-            "version": "$VER",
+            "name": "$LABEL - update, keep settings",
+            "version": "$VER build $BUILDNO",
             "new_install_prompt_erase": false,
             "builds": [
               {
@@ -99,13 +127,16 @@ jobs:
             ]
           }
           JSON
-          ls -l docs/
+          ls -l "$D/"
 
       - name: Publish signed firmware for Wi-Fi updates
-        if: steps.build.outcome == 'success' && github.ref == 'refs/heads/main'
+        if: steps.build.outcome == 'success' && steps.ch.outputs.channel != 'none'
         env:
           GH_TOKEN: ${{ github.token }}
           FW_KEY: ${{ secrets.FIRMWARE_SIGN_KEY }}
+          REL: ${{ steps.ch.outputs.release }}
+          VER: ${{ steps.ch.outputs.version }}
+          CH: ${{ steps.ch.outputs.channel }}
         run: |
           if [ -z "$FW_KEY" ]; then
             echo "::warning::FIRMWARE_SIGN_KEY secret is not set, so boards will not get this firmware over Wi-Fi"
@@ -117,37 +148,48 @@ jobs:
           printf '%s\n' "$FW_KEY" > "$RUNNER_TEMP/fw.key"
           python3 tools/sign_blocklist.py sign fwrel/firmware.bin "$RUNNER_TEMP/fw.key" --out fwrel/firmware.bin.sig
           rm -f "$RUNNER_TEMP/fw.key"
-          VER=$(grep -oP 'FIRMWARE_VERSION = "\K[^"]+' src/main.cpp)
           SIZE=$(stat -c %s fwrel/firmware.bin)
           SHA=$(sha256sum fwrel/firmware.bin | cut -d' ' -f1)
-          printf '{"version":"%s","size":%s,"sha256":"%s"}\n' "$VER" "$SIZE" "$SHA" > fwrel/firmware.json
-          if ! gh release view firmware >/dev/null 2>&1; then
-            gh release create firmware --title "Firmware for Wi-Fi updates" --latest=false \
-              --notes "Published by .github/workflows/build-flasher.yml. Boards on the over-the-air layout install newer versions at night after checking the signature."
+          printf '{"version":"%s","build":%s,"channel":"%s","size":%s,"sha256":"%s"}\n' \
+            "$VER" "${{ github.run_number }}" "$CH" "$SIZE" "$SHA" > fwrel/firmware.json
+          if ! gh release view "$REL" >/dev/null 2>&1; then
+            if [ "$CH" = stable ]; then T="Firmware for Wi-Fi updates (stable)"; else T="Firmware for Wi-Fi updates (testing)"; fi
+            gh release create "$REL" --title "$T" --latest=false --prerelease=$([ "$CH" = beta ] && echo true || echo false) \
+              --notes "Published by .github/workflows/build-flasher.yml. Boards on the $CH channel install newer builds at night after checking the signature."
           fi
           # firmware.json last: a board that reads it mid-upload sees the old
           # version, or a size/signature mismatch, and simply tries next night.
-          gh release upload firmware fwrel/firmware.bin fwrel/firmware.bin.sig --clobber
-          gh release upload firmware fwrel/firmware.json --clobber
-          echo "published v$VER ($SIZE bytes)"
+          gh release upload "$REL" fwrel/firmware.bin fwrel/firmware.bin.sig --clobber
+          gh release upload "$REL" fwrel/firmware.json --clobber
+          echo "published $CH v$VER build ${{ github.run_number }} ($SIZE bytes)"
 
-      # Only main gets the generated docs/ committed back, so pull requests
-      # stay a single commit. Branch builds just verify that everything compiles.
+      # main gets the generated docs/beta/ committed, so pull
+      # requests stay a single commit. Branch builds only check compiling.
       - name: Record status and commit
-        if: always() && github.ref == 'refs/heads/main'
+        if: always() && steps.ch.outputs.channel != 'none'
+        env:
+          D: ${{ steps.ch.outputs.docs }}
+          CH: ${{ steps.ch.outputs.channel }}
         run: |
+          mkdir -p "$D"
           {
             echo "commit: ${GITHUB_SHA}"
+            echo "ref:    ${GITHUB_REF}"
             echo "result: ${{ steps.build.outcome }}"
             echo "date:   $(date -u)"
             echo "----- last 120 lines of build log -----"
             tail -n 120 build.log 2>/dev/null || true
-          } > docs/build-status.txt
+          } > "$D/build-status.txt"
+          OUT="$RUNNER_TEMP/out"; rm -rf "$OUT"; mkdir -p "$OUT"; cp -r "$D/." "$OUT/"
           git config user.name "github-actions[bot]"
           git config user.email "41898713+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          mkdir -p "$D"
+          cp -r "$OUT/." "$D/"
           git add docs/
-          git diff --cached --quiet || git commit -m "Build firmware + web flasher (${{ steps.build.outcome }}) for ${GITHUB_SHA::7}"
-          git push
+          git diff --cached --quiet || git commit -m "Build $CH firmware + web flasher (${{ steps.build.outcome }}) for ${GITHUB_REF_NAME} ${GITHUB_SHA::7}"
+          git push origin main
 
       - name: Fail if build failed
         if: steps.build.outcome != 'success'
