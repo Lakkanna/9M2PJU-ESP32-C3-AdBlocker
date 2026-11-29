@@ -33,6 +33,15 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.1**: fixes ported from upstream v1.2.x/v1.3.0: clean Wi-Fi
+  re-associate (TP-Link "CCMP replay" loops), DNS/mDNS sockets re-bound after
+  a Wi-Fi outage, restart after 5 min offline, BOOT button forgets Wi-Fi
+  (hold at power-on, or 5 s while running), setup page lists nearby networks
+  (typed name optional, autofill off, show password), pause/resume blocking
+  (5 min / 1 h), new blocklists must be sorted. Shorter wait before the
+  setup network: ~30 s on a wrong password, ~1 min when the network isn't
+  found (was ~3.5 min either way; background retry still recovers power
+  cuts). Fixes the garbage task name in the restart breadcrumb.
 - **v1.4.0**: firmware updates over Wi-Fi. New web-flasher layout
   (`env:c3-ota`, `partitions-ota.csv`): two firmware slots + a 1.44 MB
   blocklist area holding one copy of the list (the old list is removed

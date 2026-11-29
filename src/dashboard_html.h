@@ -86,6 +86,16 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
   <div class=cards id=sys></div>
 
   <div class=panel>
+    <div class=panel-head><h2>Blocking</h2><span id=blkst class=tag></span></div>
+    <div class=row>
+      <button onclick=pauseBlock(300)>Pause 5 min</button>
+      <button onclick=pauseBlock(3600)>Pause 1 hour</button>
+      <button class=primary onclick=resumeBlock()>Resume</button>
+    </div>
+    <div class=hint>Pausing lets every site through (useful to check if the blocker is causing a problem). Banned devices stay blocked.</div>
+  </div>
+
+  <div class=panel>
     <div class=panel-head><h2>Health</h2>
       <span><button onclick=dlReport()>Download report</button> <button onclick=clearHealth()>Clear counters</button></span></div>
     <div class=verdict id=hverdict>checking...</div>
@@ -228,7 +238,7 @@ T=s.token||'';
 host.textContent='@ '+s.ip;
 if(s.version)fwver.textContent='v'+s.version;
 sys.innerHTML=[['Total blocked',fmt(s.blocked),'b'],['Total allowed',fmt(s.allowed),'a'],['Blocklist',fmt(s.domains)+' domains',''],
-['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.0')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
+['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.1')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
 ['FS',s.fstotal?Math.round(s.fsused/1024)+' / '+Math.round(s.fstotal/1024)+' KB':'—',''],
 ['Clients',s.clients.length,''],['Pending',s.pending||0,''],['Bloom',s.bloom||'off',''],
 ['Blocklist sig',(s.blsig||'unverified')+(s.sigreq?' (required)':''),''],
@@ -250,6 +260,7 @@ dhcpst.textContent=s.dhcp?'ON':'OFF';
 dhcpst.style.color=s.dhcp?'#3fb950':'#8b949e';
 cnamest.textContent=s.cname?'ON':'OFF';cnamest.style.color=s.cname?'#3fb950':'#8b949e';
 wifi.textContent=s.wifi||'—';
+blkst.textContent=s.blocking===false?('PAUSED'+(s.resumeIn?' ('+Math.ceil(s.resumeIn/60)+' min left)':'')):'ON';blkst.style.color=s.blocking===false?'#f0883e':'#3fb950';
 fwautost.textContent=s.single_app?'USB only':(s.fwauto?'ON':'OFF');fwautost.style.color=s.fwauto&&!s.single_app?'#3fb950':'#8b949e';
 fwinfo.textContent=s.single_app?'This board uses the USB-only layout. Reflash it once with the web flasher (erase) to get updates over Wi-Fi.':('Installed v'+s.version+(s.fwavail?' · latest v'+s.fwavail:'')+' · '+(s.fwstat||''));
 fwota.style.display=s.single_app?'none':'';fwf.style.display=s.single_app?'none':'';
@@ -259,6 +270,8 @@ function saveUpd(){let u=uurl.value.trim();if(u&&u.indexOf('://')<0)u='https://'
 function fetchNow(){ustat.textContent='fetching...';fetch('/fetchnow',{headers:H()}).then(r=>r.text()).then(t=>{ustat.textContent=t;load()})}
 function toggleDhcp(){fetch('/dhcp',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function toggleCname(){fetch('/cname',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
+function pauseBlock(s){fetch('/pause?s='+s,{headers:H()}).then(load)}
+function resumeBlock(){fetch('/resume',{headers:H()}).then(load)}
 function toggleFwAuto(){fetch('/fwauto',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function fwCheck(){fwinfo.textContent='checking... (if a new version installs, the board restarts in about a minute)';fetch('/fwcheck',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;setTimeout(load,1500)}).catch(()=>{fwinfo.textContent='board is restarting with the new firmware...'})}
 function toggleSigReq(){fetch('/sigrequire',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
@@ -318,10 +331,16 @@ h1{font-size:19px;margin:0 0 6px;color:#f0f6fc}h1 span{color:#3fb950}p{color:#8b
 </style></head><body><div class=wrap><div class=card>
 <h1><span>C3</span> AdBlock Setup</h1>
 <p>Connect this device to your WiFi network.</p>
-<form action=/save-wifi method=post>
-<label style="font-size:12px;color:#8b949e">WiFi Network (SSID)</label>
-<input name=ssid placeholder="Enter SSID" required>
-<label style="font-size:12px;color:#8b949e">WiFi Password</label>
-<input name=pass type=password placeholder="Enter password" required>
-<button>Connect to WiFi</button>
-</form></div></div></body></html>)HTML";
+<form action=/save-wifi method=post autocomplete=off>
+<label style="font-size:12px;color:#8b949e">Pick your Wi-Fi</label>
+<select name=pick onchange="ssid.value=''" style="width:100%;margin:6px 0 8px;padding:10px 12px;background:#0d1117;border:1px solid #30363d;color:#c9d1d9;border-radius:6px;font-size:14px">
+<option value="">-- choose --</option><!--OPTS-->
+</select>
+<label style="font-size:12px;color:#8b949e">or type the name (only if it isn't listed)</label>
+<input name=ssid id=ssid placeholder="Wi-Fi name" autocomplete=off autocorrect=off autocapitalize=none spellcheck=false>
+<label style="font-size:12px;color:#8b949e">Wi-Fi password</label>
+<input name=pass id=pw type=password placeholder="Password" autocomplete=new-password autocorrect=off autocapitalize=none spellcheck=false>
+<label style="font-size:13px;color:#8b949e;display:flex;gap:6px;align-items:center;margin:-6px 0 14px"><input type=checkbox style="width:auto;margin:0" onchange="pw.type=this.checked?'text':'password'"> show password</label>
+<button>Connect to Wi-Fi</button>
+</form>
+<p style="margin-top:14px">Use your 2.4 GHz Wi-Fi. Tip: holding the BOOT button for 5 s later brings this page back.</p></div></div></body></html>)HTML";
