@@ -208,10 +208,12 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
     <div class="row row-full" id=fwota>
       <button onclick=toggleFwAuto()>Toggle auto-update</button>
       <span id=fwautost class=tag></span>
+      <select id=fwch onchange=setChannel()><option value=stable>Channel: Stable</option><option value=beta>Channel: Testing</option></select>
       <button class=primary onclick=fwCheck()>Check for update now</button>
+      <button onclick=fwRollback()>Roll back to previous version</button>
     </div>
     <div class=hint id=fwinfo></div>
-    <div class=hint>New firmware installs itself at night (same window as the blocklist), is signature-checked, and switches back to the old version if it can't get online. Recovery or first install: <a href="https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/" target="_blank" rel="noopener" style="color:#58a6ff">open the web flasher</a> on a laptop (Chrome/Edge, board on USB).</div>
+    <div class=hint><b>Stable</b>: the version released to everyone. <b>Testing</b>: every new build from main, for trying changes first (your own board). <b>Roll back</b>: installs the version released before the current one. New firmware installs itself at night (same window as the blocklist), is signature-checked, and switches back to the old version if it can't get online. Recovery or first install: <a href="https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/" target="_blank" rel="noopener" style="color:#58a6ff">open the web flasher</a> on a laptop (Chrome/Edge, board on USB).</div>
     <div style="font-weight:600;font-size:11px;color:#8b949e;margin:10px 0 6px;text-transform:uppercase;letter-spacing:0.5px">Manual firmware upload</div>
     <form id=fwf class="row row-full">
       <input type=file id=fwb accept=.bin class=flex-1>
@@ -245,7 +247,7 @@ if(s.token)T=s.token;
 host.textContent='@ '+s.ip;
 if(s.version)fwver.textContent='v'+s.version;
 sys.innerHTML=[['Total blocked',fmt(s.blocked),'b'],['Total allowed',fmt(s.allowed),'a'],['Blocklist',fmt(s.domains)+' domains',''],
-['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.4')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
+['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.5')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
 ['FS',s.fstotal?Math.round(s.fsused/1024)+' / '+Math.round(s.fstotal/1024)+' KB':'—',''],
 ['Clients',s.clients.length,''],['Pending',s.pending||0,''],['Bloom',s.bloom||'off',''],
 ['Blocklist sig',(s.blsig||'unverified')+(s.sigreq?' (required)':''),''],
@@ -269,7 +271,8 @@ cnamest.textContent=s.cname?'ON':'OFF';cnamest.style.color=s.cname?'#3fb950':'#8
 wifi.textContent=s.wifi||'—';
 blkst.textContent=s.blocking===false?('PAUSED'+(s.resumeIn?' ('+Math.ceil(s.resumeIn/60)+' min left)':'')):'ON';blkst.style.color=s.blocking===false?'#f0883e':'#3fb950';
 fwautost.textContent=s.single_app?'USB only':(s.fwauto?'ON':'OFF');fwautost.style.color=s.fwauto&&!s.single_app?'#3fb950':'#8b949e';
-fwinfo.textContent=s.single_app?'This board uses the USB-only layout. Reflash it once with the web flasher (erase) to get updates over Wi-Fi.':('Installed v'+s.version+(s.fwavail?' · latest v'+s.fwavail:'')+' · '+(s.fwstat||''));
+fwinfo.textContent=s.single_app?'This board uses the USB-only layout. Reflash it once with the web flasher (erase) to get updates over Wi-Fi.':('Installed v'+s.version+(s.build?' build '+s.build:'')+(s.fwavail?' · latest v'+s.fwavail:'')+' · '+(s.fwstat||''));
+if(document.activeElement!=fwch)fwch.value=s.fwchan||'stable';
 fwota.style.display=s.single_app?'none':'';fwf.style.display=s.single_app?'none':'';
 if(document.activeElement!=txsel && s.txpower)txsel.value=s.txpower;}
 function addDom(){let d=dom.value.trim();if(d){fetch('/addblock?d='+encodeURIComponent(d),{headers:H()}).then(()=>{dom.value='';load()})}}
@@ -280,6 +283,8 @@ function toggleCname(){fetch('/cname',{headers:H()}).then(r=>r.text()).then(t=>{
 function pauseBlock(s){fetch('/pause?s='+s,{headers:H()}).then(load)}
 function resumeBlock(){fetch('/resume',{headers:H()}).then(load)}
 function toggleFwAuto(){fetch('/fwauto',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
+function setChannel(){fetch('/fwchannel?c='+fwch.value,{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t})}
+function fwRollback(){if(!confirm('Install the previous released version on this board? It restarts afterwards. Settings stay.'))return;busy(1);fwinfo.textContent='rolling back... (about a minute, the board restarts)';fetch('/fwrollback',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;busy(0)}).catch(()=>{fwinfo.textContent='board is restarting with the previous version... this page reconnects by itself';setTimeout(()=>busy(0),20000)})}
 function fwCheck(){busy(1);fwinfo.textContent='checking... (if a new version installs, the board restarts in about a minute)';fetch('/fwcheck',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;busy(0)}).catch(()=>{fwinfo.textContent='board is restarting with the new firmware... this page reconnects by itself';setTimeout(()=>busy(0),20000)})}
 function toggleSigReq(){fetch('/sigrequire',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function saveWifi(){let s=wssid.value.trim(),p=wpass.value.trim();if(!s){wmsg.textContent='enter SSID';return}
