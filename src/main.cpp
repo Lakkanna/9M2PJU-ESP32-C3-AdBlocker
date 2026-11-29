@@ -59,6 +59,8 @@
 #include "blocklist_pubkey.h"
 #include "firmware_pubkey.h"
 #include "esp_ota_ops.h"
+#include "lwip/sockets.h"
+#include <errno.h>
 
 // ---- config ----
 // Upstream resolvers: Quad9 first; if it hasn't answered after
@@ -86,7 +88,7 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.2";
+static const char* FIRMWARE_VERSION = "1.4.3";
 static const String DASHBOARD_ETAG = String("c3adb-v") + FIRMWARE_VERSION;
 
 // ---- WiFi TX power & thermal configuration ----
@@ -1995,9 +1997,57 @@ static String httpErrStr(int code) {
   if (s.length()) return String(code) + " (" + s + ")";
   return String(code);
 }
+// Open network sockets vs the stack's limit. Every server, UDP port and
+// download holds one; when they run out, a new connection fails at once
+// with a "Generic error" that looks like a TLS problem.
+static int socketsInUse(int* maxOut = nullptr) {
+#ifdef CONFIG_LWIP_MAX_SOCKETS
+  const int maxS = CONFIG_LWIP_MAX_SOCKETS;
+#else
+  const int maxS = 10;
+#endif
+  int used = 0;
+  for (int i = 0; i < maxS; i++)
+    if (lwip_fcntl(LWIP_SOCKET_OFFSET + i, F_GETFL, 0) >= 0) used++;
+  if (maxOut) *maxOut = maxS;
+  return used;
+}
 static String netDiag() {
+  int maxS = 0, used = socketsInUse(&maxS);
   return "wifi:" + String(WiFi.status() == WL_CONNECTED ? "up" : "down") +
-         " rssi:" + String(WiFi.RSSI()) + " heap:" + String(ESP.getFreeHeap() / 1024) + "k";
+         " rssi:" + String(WiFi.RSSI()) + " heap:" + String(ESP.getFreeHeap() / 1024) + "k" +
+         " sock:" + String(used) + "/" + String(maxS);
+}
+// Plain TCP connect (no TLS) to tell "can't reach it at all" from "TLS
+// failed": reports the time taken and the error number.
+static String tcpProbe(const IPAddress& ip, uint16_t port) {
+  WiFiClient t;
+  uint32_t t0 = millis();
+  errno = 0;
+  bool ok = t.connect(ip, port, 5000);
+  int e = errno;
+  uint32_t ms = millis() - t0;
+  t.stop();
+  if (ok) return ip.toString() + ":" + String(port) + " tcp ok " + String(ms) + "ms";
+  return ip.toString() + ":" + String(port) + " tcp FAIL errno " + String(e) + " (" + String(strerror(e)) +
+         ") " + String(ms) + "ms";
+}
+// Why did a connection to host fail? DNS, then TCP to it, then TCP to a
+// control address, plus socket use. Goes into the status text and Health.
+static String connectDiag(const String& host) {
+  IPAddress ip;
+  String d = host + ": ";
+  if (WiFi.hostByName(host.c_str(), ip) != 1) d += "DNS FAIL";
+  else d += tcpProbe(ip, 443);
+  d += " | " + tcpProbe(IPAddress(1, 1, 1, 1), 443) + " | " + netDiag();
+  return d;
+}
+static String urlHost(const String& url) {
+  int se = url.indexOf("://");
+  String h = url.substring(se >= 0 ? se + 3 : 0);
+  int sl = h.indexOf('/'); if (sl > 0) h = h.substring(0, sl);
+  int co = h.indexOf(':'); if (co > 0) h = h.substring(0, co);
+  return h;
 }
 // Append ".sig" to a blocklist URL without corrupting any ?query/#fragment.
 // (GitHub release redirects land on signed release-assets URLs like
@@ -2072,10 +2122,29 @@ static bool fetchBlocklistImpl(String url);
 // Bloom filter loaded the board only has ~28 KB. The Bloom filter is just a
 // speed-up (lookups stay correct without it, they read flash instead), so
 // it is released for the download and loaded again afterwards.
+static bool socketsPaused = false;
 static void releaseBloomForTls() {
   if (bloomFilter) { free(bloomFilter); bloomFilter = nullptr; }
+  // Free two sockets for the download: DNS-over-TCP (rare; devices fall
+  // back to UDP) and the network-flashing listener. Restored afterwards.
+  if (!socketsPaused) {
+    socketsPaused = true;
+    tcpDnsServer.stop();
+#ifndef SINGLE_APP
+    ArduinoOTA.end();
+#endif
+  }
+}
+static void restoreSockets() {
+  if (!socketsPaused) return;
+  socketsPaused = false;
+  tcpDnsServer.begin();
+#ifndef SINGLE_APP
+  ArduinoOTA.begin();
+#endif
 }
 static void restoreBloom() {
+  restoreSockets();
   if (blocklist && !bloomFilter) {
     loadBloomFromBlocklist(blocklist);
     if (!bloomFilter) diagLog("Bloom filter couldn't be reloaded (RAM); lookups use flash until restart");
@@ -2187,8 +2256,9 @@ static bool fetchBlocklistImpl(String url) {
     if (code < 0) {
       String detail = "HTTP " + httpErrStr(code);
       if (tlsCode && tlsErr[0]) detail += " tls:" + String(tlsErr);
-      detail += " [" + netDiag() + "]";
+      detail += " at hop " + String(hop) + " [" + connectDiag(urlHost(currentUrl)) + "]";
       updateStatus = detail;
+      diagLog("Download failed: %.56s", detail.c_str());
       LOG("[remote] %s\n", updateStatus.c_str());
       return false;
     }
@@ -2396,7 +2466,9 @@ static String jsonField(const String& j, const char* key) {
 
 #ifndef SINGLE_APP
 // GET following GitHub's redirects. On 200 the connection is left open.
+static String fwNetDetail;
 static int fwGet(HTTPClient& http, WiFiClientSecure& cs, String url) {
+  fwNetDetail = "";
   static const char* hk[] = {"Location"};
   for (int hop = 0; hop < 6; hop++) {
     cs.stop();
@@ -2426,6 +2498,8 @@ static int fwGet(HTTPClient& http, WiFiClientSecure& cs, String url) {
     }
     if (code < 0) {
       http.end();
+      fwNetDetail = "hop " + String(hop) + " [" + connectDiag(urlHost(url)) + "]";
+      LOG("[fw] %s\n", fwNetDetail.c_str());
       return code;
     }
     if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
@@ -2444,7 +2518,7 @@ static bool fwGetSmall(const String& url, String& out, uint8_t* bin = nullptr, s
   WiFiClientSecure cs; HTTPClient http;
   int code = fwGet(http, cs, url);
   if (code != 200) {
-    fwStatus = "download failed: HTTP " + httpErrStr(code) + " (free RAM " + String(ESP.getFreeHeap() / 1024) + " KB)";
+    fwStatus = "download failed: HTTP " + httpErrStr(code) + (fwNetDetail.length() ? " " + fwNetDetail : String(""));
     return false;
   }
   WiFiClient* st = http.getStreamPtr();
@@ -2987,6 +3061,9 @@ void setup() {
   // Network flashing (espota) needs the dashboard password, so nobody else
   // on the Wi-Fi can push firmware to the board.
   ArduinoOTA.setPassword(authPassword.c_str());
+  // Our own mDNS (c3adblock.local + http service) is set up above; keep
+  // ArduinoOTA away from it so pausing OTA for downloads can't tear it down.
+  ArduinoOTA.setMdnsEnabled(false);
   ArduinoOTA.begin();
 #endif
 

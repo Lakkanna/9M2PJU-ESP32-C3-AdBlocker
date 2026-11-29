@@ -33,6 +33,12 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.3**: download failures now say why: which hop, DNS result, a plain
+  TCP test to the host and to 1.1.1.1 with the error number, and sockets in
+  use (status line, firmware status, Health). DNS-over-TCP and network
+  flashing pause during downloads to free two sockets. Dashboard keeps its
+  token when a poll fails and tells you to wait instead of sending an empty
+  one.
 - **v1.4.2**: firmware/blocklist downloads release the 128 KB Bloom filter
   during TLS (the board had ~28 KB free, a handshake needs ~45 KB) and reload
   it after; firmware download retries each TLS hop 3 times; the resolver
