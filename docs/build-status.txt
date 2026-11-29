@@ -1,6 +1,6 @@
-commit: 893b1c673fbde5f6f49881f7de73f2fdd685c42e
+commit: 070da1b4aa7cd67ff72ad1cd00470379e873094a
 result: success
-date:   Sun Nov 29 10:04:38 UTC 2026
+date:   Sun Nov 29 13:04:50 UTC 2026
 ----- last 120 lines of build log -----
 |-- HTTPClient @ 2.0.0
 |-- LittleFS @ 2.0.0
@@ -47,15 +47,15 @@ Archiving .pio/build/c3-single/lib552/libWiFiClientSecure.a
 Indexing .pio/build/c3-single/lib552/libWiFiClientSecure.a
 Compiling .pio/build/c3-single/lib620/LittleFS/LittleFS.cpp.o
 Compiling .pio/build/c3-single/lib1ce/WebServer/Parsing.cpp.o
-Archiving .pio/build/c3-single/lib620/libLittleFS.a
-Indexing .pio/build/c3-single/lib620/libLittleFS.a
-Compiling .pio/build/c3-single/lib1ce/WebServer/WebServer.cpp.o
 Archiving .pio/build/c3-single/lib7aa/libFS.a
 Indexing .pio/build/c3-single/lib7aa/libFS.a
+Compiling .pio/build/c3-single/lib1ce/WebServer/WebServer.cpp.o
+Archiving .pio/build/c3-single/lib620/libLittleFS.a
+Indexing .pio/build/c3-single/lib620/libLittleFS.a
 Compiling .pio/build/c3-single/lib1ce/WebServer/detail/mimetable.cpp.o
-Compiling .pio/build/c3-single/FrameworkArduino/Esp.cpp.o
 Archiving .pio/build/c3-single/lib67b/libHTTPClient.a
 Indexing .pio/build/c3-single/lib67b/libHTTPClient.a
+Compiling .pio/build/c3-single/FrameworkArduino/Esp.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FirmwareMSC.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FunctionalInterrupt.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/HWCDC.cpp.o
@@ -110,15 +110,15 @@ Retrieving maximum program size .pio/build/c3-single/firmware.elf
 Checking size .pio/build/c3-single/firmware.elf
 Advanced Memory Usage is available via "PlatformIO Home > Project Inspect"
 RAM:   [==        ]  23.7% (used 77588 bytes from 327680 bytes)
-Flash: [========  ]  84.0% (used 1100750 bytes from 1310720 bytes)
+Flash: [========  ]  84.1% (used 1102778 bytes from 1310720 bytes)
 Building .pio/build/c3-single/firmware.bin
 esptool.py v4.11.0
 Creating esp32c3 image...
 Merged 2 ELF sections
 Successfully created esp32c3 image.
-========================= [SUCCESS] Took 9.77 seconds =========================
+========================= [SUCCESS] Took 12.95 seconds =========================
 
 Environment    Status    Duration
 -------------  --------  ------------
-c3-single      SUCCESS   00:00:09.767
-========================= 1 succeeded in 00:00:09.767 =========================
+c3-single      SUCCESS   00:00:12.949
+========================= 1 succeeded in 00:00:12.949 =========================
