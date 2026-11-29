@@ -1,6 +1,6 @@
-commit: bea56e31433ab7d39e39e3c05f2b3d1915717f56
+commit: 107aa2ed8091e81fef6accb7edcece8b412be1bf
 result: success
-date:   Sun Nov 29 09:04:26 UTC 2026
+date:   Sun Nov 29 09:54:30 UTC 2026
 ----- last 120 lines of build log -----
 |-- HTTPClient @ 2.0.0
 |-- LittleFS @ 2.0.0
@@ -35,9 +35,9 @@ Compiling .pio/build/c3-single/lib552/WiFiClientSecure/WiFiClientSecure.cpp.o
 Archiving .pio/build/c3-single/lib989/libWiFi.a
 Indexing .pio/build/c3-single/lib989/libWiFi.a
 Compiling .pio/build/c3-single/lib552/WiFiClientSecure/esp_crt_bundle.c.o
+Compiling .pio/build/c3-single/lib552/WiFiClientSecure/ssl_client.cpp.o
 Archiving .pio/build/c3-single/lib4b6/libESPmDNS.a
 Indexing .pio/build/c3-single/lib4b6/libESPmDNS.a
-Compiling .pio/build/c3-single/lib552/WiFiClientSecure/ssl_client.cpp.o
 Compiling .pio/build/c3-single/lib67b/HTTPClient/HTTPClient.cpp.o
 Archiving .pio/build/c3-single/lib134/libArduinoOTA.a
 Indexing .pio/build/c3-single/lib134/libArduinoOTA.a
@@ -47,24 +47,24 @@ Archiving .pio/build/c3-single/lib552/libWiFiClientSecure.a
 Indexing .pio/build/c3-single/lib552/libWiFiClientSecure.a
 Compiling .pio/build/c3-single/lib620/LittleFS/LittleFS.cpp.o
 Compiling .pio/build/c3-single/lib1ce/WebServer/Parsing.cpp.o
-Archiving .pio/build/c3-single/lib7aa/libFS.a
-Indexing .pio/build/c3-single/lib7aa/libFS.a
-Compiling .pio/build/c3-single/lib1ce/WebServer/WebServer.cpp.o
 Archiving .pio/build/c3-single/lib620/libLittleFS.a
 Indexing .pio/build/c3-single/lib620/libLittleFS.a
-Compiling .pio/build/c3-single/lib1ce/WebServer/detail/mimetable.cpp.o
-Compiling .pio/build/c3-single/FrameworkArduino/Esp.cpp.o
+Compiling .pio/build/c3-single/lib1ce/WebServer/WebServer.cpp.o
+Archiving .pio/build/c3-single/lib7aa/libFS.a
+Indexing .pio/build/c3-single/lib7aa/libFS.a
 Archiving .pio/build/c3-single/lib67b/libHTTPClient.a
 Indexing .pio/build/c3-single/lib67b/libHTTPClient.a
+Compiling .pio/build/c3-single/lib1ce/WebServer/detail/mimetable.cpp.o
+Compiling .pio/build/c3-single/FrameworkArduino/Esp.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FirmwareMSC.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FunctionalInterrupt.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/HWCDC.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/HardwareSerial.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/IPAddress.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/IPv6Address.cpp.o
-Compiling .pio/build/c3-single/FrameworkArduino/MD5Builder.cpp.o
 Archiving .pio/build/c3-single/lib1ce/libWebServer.a
 Indexing .pio/build/c3-single/lib1ce/libWebServer.a
+Compiling .pio/build/c3-single/FrameworkArduino/MD5Builder.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/Print.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/Stream.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/StreamString.cpp.o
@@ -109,16 +109,16 @@ Linking .pio/build/c3-single/firmware.elf
 Retrieving maximum program size .pio/build/c3-single/firmware.elf
 Checking size .pio/build/c3-single/firmware.elf
 Advanced Memory Usage is available via "PlatformIO Home > Project Inspect"
-RAM:   [==        ]  23.2% (used 75972 bytes from 327680 bytes)
-Flash: [========  ]  83.4% (used 1092598 bytes from 1310720 bytes)
+RAM:   [==        ]  23.6% (used 77300 bytes from 327680 bytes)
+Flash: [========  ]  83.9% (used 1099300 bytes from 1310720 bytes)
 Building .pio/build/c3-single/firmware.bin
 esptool.py v4.11.0
 Creating esp32c3 image...
 Merged 2 ELF sections
 Successfully created esp32c3 image.
-========================= [SUCCESS] Took 7.20 seconds =========================
+========================= [SUCCESS] Took 12.84 seconds =========================
 
 Environment    Status    Duration
 -------------  --------  ------------
-c3-single      SUCCESS   00:00:07.202
-========================= 1 succeeded in 00:00:07.202 =========================
+c3-single      SUCCESS   00:00:12.840
+========================= 1 succeeded in 00:00:12.840 =========================
