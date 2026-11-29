@@ -33,6 +33,10 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.4**: dashboard polls one request at a time (stats every 3 s, health
+  every 9 s), drops a poll after 8 s, pauses while the tab is hidden, and
+  stops polling during flash/fetch/update checks, so requests no longer pile
+  up on the board.
 - **v1.4.3**: download failures now say why: which hop, DNS result, a plain
   TCP test to the host and to 1.1.1.1 with the error number, and sockets in
   use (status line, firmware status, Health). DNS-over-TCP and network
