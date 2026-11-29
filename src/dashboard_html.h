@@ -238,7 +238,7 @@ T=s.token||'';
 host.textContent='@ '+s.ip;
 if(s.version)fwver.textContent='v'+s.version;
 sys.innerHTML=[['Total blocked',fmt(s.blocked),'b'],['Total allowed',fmt(s.allowed),'a'],['Blocklist',fmt(s.domains)+' domains',''],
-['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.1')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
+['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.2')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
 ['FS',s.fstotal?Math.round(s.fsused/1024)+' / '+Math.round(s.fstotal/1024)+' KB':'—',''],
 ['Clients',s.clients.length,''],['Pending',s.pending||0,''],['Bloom',s.bloom||'off',''],
 ['Blocklist sig',(s.blsig||'unverified')+(s.sigreq?' (required)':''),''],
@@ -297,13 +297,14 @@ let w=[];
 if(h.reset&&h.reset!='power on'&&h.reset!='software restart'&&h.reset!='USB reset')w.push(`The board restarted by itself (${esc(h.reset)}). The first event below says what it was doing.`);
 if(h.wifiDrops)w.push(`Wi-Fi dropped ${h.wifiDrops} time(s), last because: ${esc(h.wifiReason)}. Every site fails until it reconnects. Move the board nearer the router or raise TX power.`);
 if(h.droppedFull)w.push(`The board ran out of RAM ${fmt(h.droppedFull)} time(s) with ${h.pendingMax}+ lookups waiting, and had to drop some.`);
+if(h.heapMin<20000)w.push(`Free RAM dropped to ${Math.round(h.heapMin/1024)} KB at some point. Below ~45 KB the board can't download updates.`);
 if(h.timeouts)w.push(`${fmt(h.timeouts)} lookup(s) got no answer from Quad9 or Cloudflare. That usually means the internet line or the board's Wi-Fi lost packets.`);
 if(h.stallMax>=1000)w.push(`The board stopped answering for ${(h.stallMax/1000).toFixed(1)} s while doing: ${esc(h.stallWhat)} (${esc(h.stallAt)}).`);
-if(h.rttAvg>300)w.push(`Internet lookups are slow: ${h.rttAvg} ms on average.`);
+if(h.rttAvg>300)w.push(`Internet lookups are slow: ${h.rttAvg} ms on average (Quad9 ${h.upMs?h.upMs[0]:'?'} ms, Cloudflare ${h.upMs?h.upMs[1]:'?'} ms). The board asks the faster one first.`);
 hverdict.innerHTML=w.length?w.map(x=>`<div class=warn>${x}</div>`).join(''):`<div class=ok>No problems seen in the last ${dur(h.upS)}. ${fmt(h.queries)} lookups handled.</div>`;
 hmini.innerHTML=[['Lookups',fmt(h.queries)],['Answered by Quad9 / Cloudflare',fmt(h.answered[0])+' / '+fmt(h.answered[1])],
 ['Re-asked Cloudflare',fmt(h.retried)],['No answer',fmt(h.timeouts)],['Waited in line / dropped',fmt(h.queued||0)+' / '+fmt(h.droppedFull)],['Longest line',h.waitPeak||0],
-['Answer time avg / max',h.rttAvg+' / '+h.rttMax+' ms'],['Busiest moment',h.pendingPeak+' of '+h.pendingMax+' slots'],
+['Answer time avg / max',h.rttAvg+' / '+h.rttMax+' ms'],['Asked first',h.upFirst?esc(h.upFirst)+' (Quad9 '+h.upMs[0]+' ms, Cloudflare '+h.upMs[1]+' ms)':'—'],['Busiest moment',h.pendingPeak+' of '+h.pendingMax+' slots'],
 ['Longest pause',h.stallMax?(h.stallMax/1000).toFixed(1)+' s ('+esc(h.stallWhat)+')':'none'],['Wi-Fi drops',h.wifiDrops],
 ['Signal',h.rssi+' dBm'],['Lowest free RAM',Math.round(h.heapMin/1024)+' KB'],['Last restart',esc(h.reset)],
 ['Clock',esc(h.now)],['Last blocklist update',esc(h.lastUpdate)]]
