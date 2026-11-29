@@ -86,7 +86,7 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.0";
+static const char* FIRMWARE_VERSION = "1.4.1";
 static const String DASHBOARD_ETAG = String("c3adb-v") + FIRMWARE_VERSION;
 
 // ---- WiFi TX power & thermal configuration ----
@@ -247,7 +247,8 @@ static const char* resetReasonStr(esp_reset_reason_t r) {
 }
 static const char* wifiReasonStr(uint8_t r) {
   switch (r) {
-    case 2: case 6: case 7: return "router dropped us";
+    case 2: return "login expired (wrong password?)";
+    case 6: case 7: return "router dropped us";
     case 4: case 200: return "signal too weak (beacon lost)";
     case 8: return "left network";
     case 15: case 204: return "wrong password / handshake";
@@ -270,7 +271,11 @@ static void diagBoot() {
   }
   rtcMagic = RTC_MAGIC;
   rtcUptimeS = 0;
-  setTask("starting");
+  // Write the breadcrumb directly: setTask() skips unchanged tasks, and
+  // curTask already starts as "starting", so it would leave stale bytes.
+  curTask = "starting";
+  strncpy(rtcTask, curTask, sizeof(rtcTask) - 1);
+  rtcTask[sizeof(rtcTask) - 1] = 0;
 }
 
 static void onWifiDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
@@ -306,6 +311,8 @@ static const char* COLLECTED_HEADERS[] = {"Authorization", "If-None-Match", "Ori
 String updateUrl, updateStatus = "never";
 uint32_t updateIntervalH = 24, lastCheckMs = 0;
 bool autoUpdate = true;      // off = list only changes by "Fetch now" or upload
+static bool blockingOn = true;     // false = paused from the dashboard
+static uint32_t resumeAt = 0;      // millis() to auto-resume; 0 = until Resume
 int updateHour = 2;          // daily updates start in [updateHour, updateHour+3) local time
 static uint32_t lastDnsActivityMs = 0;
 bool dhcpEnabled = false;
@@ -687,7 +694,9 @@ static bool replyHasBlockedCname(const uint8_t* pkt, int len) {
 
 // If the reply cloaks a blocked CNAME, rewrite it in place as a sinkhole
 // answer. Returns the new length (or the original length if untouched).
+static bool blockingPaused();
 static int sinkholeCnameReply(uint8_t* pkt, int len) {
+  if (blockingPaused()) return len;
   if (!replyHasBlockedCname(pkt, len)) return len;
   char domain[256]; uint16_t qtype = 0; int qend = len;
   if (!parseQuery(pkt, len, domain, &qtype, &qend)) return len;
@@ -861,7 +870,7 @@ static bool handleDns() {
 
   Dev* c = getClient((uint32_t)cip);
   bool ban = c && c->banned;
-  bool blocked = ban || (dl && isBlocked(domain, dl));
+  bool blocked = ban || (blockingOn && dl && isBlocked(domain, dl));
 
   if (blocked) {
     int rlen = buildBlocked(dnsBuf, qend, qtype);
@@ -999,7 +1008,7 @@ static bool handleTcpDns() {
   size_t dl = parseQuery(tcpBuf, total, domain, &qtype, &qend);
   Dev* c = getClient((uint32_t)tcpDnsClient.remoteIP());
   bool ban = c && c->banned;
-  bool blocked = ban || (dl && isBlocked(domain, dl));
+  bool blocked = ban || (blockingOn && dl && isBlocked(domain, dl));
 
   int rlen;
   if (blocked) {
@@ -1314,6 +1323,8 @@ static void handleStats() {
              ",\"upurl\":\"" + jesc(updateUrl) + "\",\"upiv\":" + updateIntervalH +
              ",\"upauto\":" + (autoUpdate ? "true" : "false") + ",\"uphour\":" + updateHour +
              ",\"fwauto\":" + (fwAutoUpdate ? "true" : "false") +
+             ",\"blocking\":" + (blockingOn ? "true" : "false") +
+             ",\"resumeIn\":" + (uint32_t)(!blockingOn && resumeAt ? (resumeAt - millis()) / 1000 : 0) +
              ",\"fwstat\":\"" + jesc(fwStatus) + "\",\"fwavail\":\"" + jesc(fwAvailable) + "\"" +
              ",\"upstat\":\"" + jesc(updateStatus) + "\"" +
              ",\"txpower\":\"" + txPowerSetting + "\"" +
@@ -1404,6 +1415,25 @@ static void handleHealthReset() {
   diagFailedCount = diagFailedNext = diagBlockedCount = diagBlockedNext = 0;
   diagLog("Health counters cleared");
   web.send(200, "text/plain", "ok");
+}
+
+static bool blockingPaused() { return !blockingOn; }
+static void handlePause() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  long secs = web.hasArg("s") ? web.arg("s").toInt() : 0;
+  blockingOn = false;
+  resumeAt = secs > 0 ? millis() + (uint32_t)secs * 1000UL : 0;
+  if (secs > 0) diagLog("Blocking paused for %ld min", secs / 60);
+  else diagLog("Blocking paused until Resume");
+  web.send(200, "text/plain", "paused");
+}
+static void handleResume() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  blockingOn = true; resumeAt = 0;
+  diagLog("Blocking resumed");
+  web.send(200, "text/plain", "resumed");
 }
 
 static void handleBan() {
@@ -1708,7 +1738,29 @@ static bool commitNewBlocklist() {
         uint32_t nh = hdr[6] | (hdr[7] << 8) | (hdr[8] << 16) | (hdr[9] << 24);
         uint32_t bb = hdr[10] | (hdr[11] << 8) | (hdr[12] << 16) | (hdr[13] << 24);
         size_t expected = BL_HEADER_SIZE + (bb + 7) / 8 + (size_t)nh * HASH_BYTES;
-        if (sz == expected && nh > 0) ok = true;
+        if (sz == expected && nh > 0) {
+          // Every hash must be larger than the one before it, or binary
+          // search would silently miss domains. Stream through the table.
+          size_t tableOff = BL_HEADER_SIZE + (bb + 7) / 8;
+          chk.seek(tableOff);
+          static uint8_t sb[1280];  // 256 hashes per read
+          uint64_t prev = 0; bool first = true, sorted = true;
+          uint32_t seen = 0;
+          while (seen < nh && sorted) {
+            size_t want = min((size_t)(nh - seen) * HASH_BYTES, sizeof(sb));
+            size_t n = chk.read(sb, want);
+            if (n != want) { sorted = false; break; }
+            for (size_t i = 0; i < n; i += HASH_BYTES) {
+              uint64_t v = 0;
+              for (int b = HASH_BYTES - 1; b >= 0; b--) v = (v << 8) | sb[i + b];
+              if (!first && v <= prev) { sorted = false; break; }
+              prev = v; first = false; seen++;
+            }
+            dnsPump();
+          }
+          if (sorted) ok = true;
+          else { LOGN("[bl] not a sorted blocklist — rejecting"); swapStatus = "not a sorted blocklist"; }
+        }
         else if (nh == 0) { LOGN("[bl] rejecting empty blocklist"); swapStatus = "empty blocklist"; }
         else {
           // Short write: almost always a full LittleFS (the swap stages
@@ -2490,6 +2542,10 @@ static void saveWifiCfg(const String& ssid, const String& pass) {
   f.println(ssid); f.println(pass); f.close();
 }
 
+static uint8_t lastConnectReason = 0;
+// Network seen, but it refused us: almost always a wrong password.
+static bool reasonIsAuthFail(uint8_t r) { return r == 2 || r == 15 || r == 202 || r == 204; }
+
 static bool connectWiFi() {
   String ssid, pass;
   bool hasCfg = loadWifiCfg(ssid, pass);
@@ -2502,6 +2558,14 @@ static bool connectWiFi() {
 
   if (!trySsid) return false;
 
+  // Clean (re)associate: leftover state from a stale association causes the
+  // "CCMP replay detected" storms and endless connect-failed loops seen on
+  // TP-Link routers after they reboot or rekey (fix from upstream v1.2.x).
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setHostname("c3adblock");
+  WiFi.disconnect(false, true);
+  delay(100);
   WiFi.mode(WIFI_STA);
   // Radio always on (no modem sleep). With MIN_MODEM the radio napped
   // between router beacons, so every lookup waited for the next beacon and
@@ -2511,6 +2575,7 @@ static bool connectWiFi() {
   WiFi.setSleep(WIFI_PS_NONE);
   WiFi.begin(trySsid, tryPass);
   applyTxPower(txPowerSetting);
+  WiFi.setSleep(WIFI_PS_NONE);  // begin() can reset it on some cores
   LOG("WiFi: connecting to %s", trySsid);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 15000) {
@@ -2522,7 +2587,8 @@ static bool connectWiFi() {
     LOGN("\nWiFi up: " + WiFi.localIP().toString());
     return true;
   }
-  LOGN("\nWiFi connect failed");
+  lastConnectReason = dWifiLastReason;  // before our own disconnect overwrites it
+  LOG("\nWiFi connect failed: %s (reason %u)\n", wifiReasonStr(lastConnectReason), (unsigned)lastConnectReason);
   WiFi.disconnect();
   return false;
 }
@@ -2563,6 +2629,30 @@ static bool hasSavedWifi() {
   return loadWifiCfg(ss, pp) || String(WIFI_SSID) != "YOUR_WIFI_SSID";
 }
 
+// HTML escaping for the setup page (scanned network names are untrusted).
+static String htmlEscape(const String& in) {
+  String o;
+  o.reserve(in.length());
+  for (unsigned i = 0; i < in.length(); i++) {
+    char ch = in[i];
+    switch (ch) {
+      case '&': o += "&amp;"; break;
+      case '<': o += "&lt;"; break;
+      case '>': o += "&gt;"; break;
+      case '"': o += "&quot;"; break;
+      case '\'': o += "&#39;"; break;
+      default: o += ch;
+    }
+  }
+  return o;
+}
+static String portalOpts;
+static String portalPage() {
+  String html = FPSTR(PORTAL_HTML);
+  html.replace("<!--OPTS-->", portalOpts);
+  return html;
+}
+
 static void runCaptivePortal() {
   // If a network is already saved (e.g. after a power cut the board booted
   // before the router's WiFi was up), keep trying it in the background while
@@ -2575,6 +2665,24 @@ static void runCaptivePortal() {
   // looking for a missing network hops across channels nonstop, which keeps
   // knocking the setup AP off the air so phones can't join it. Background
   // retries below are short, spaced out, and skipped while a phone is on.
+  setTask("setup portal");
+  // List nearby networks so the name can be picked instead of typed (phones
+  // like to autofill the wrong thing into a free-text box).
+  WiFi.mode(WIFI_STA);
+  delay(200);
+  int nets = 0;
+  for (int attempt = 1; attempt <= 3 && nets <= 0; attempt++) {
+    if (attempt > 1) delay(700);
+    nets = WiFi.scanNetworks();
+    LOG("[setup] scan %d/3: %d networks\n", attempt, nets);
+  }
+  portalOpts = "";
+  for (int i = 0; i < nets && i < 20; i++) {
+    String sn = WiFi.SSID(i);
+    if (!sn.length() || portalOpts.indexOf(">" + htmlEscape(sn) + "<") >= 0) continue;  // hidden / duplicate
+    portalOpts += "<option value=\"" + htmlEscape(sn) + "\">" + htmlEscape(sn) + "</option>";
+  }
+  WiFi.scanDelete();
   WiFi.setAutoReconnect(false);
   WiFi.disconnect();
   WiFi.mode(bgRetry ? WIFI_AP_STA : WIFI_AP);
@@ -2582,7 +2690,7 @@ static void runCaptivePortal() {
   applyTxPower(txPowerSetting);
   LOGN("\n[captive] AP: C3AdBlock-Setup — connect and open http://192.168.4.1");
   captiveDns.begin(53);
-  web.on("/", []() { web.send(200, "text/html", PORTAL_HTML); });
+  web.on("/", []() { web.send(200, "text/html", portalPage()); });
   auto portalRedirect = []() { web.sendHeader("Location", "http://192.168.4.1/", true); web.send(302, "text/plain", ""); };
   web.on("/generate_204", []() { web.send(204); });  // Android
   web.on("/connecttest.txt", portalRedirect);        // Windows
@@ -2590,13 +2698,15 @@ static void runCaptivePortal() {
   web.on("/ncsi.txt", portalRedirect);               // Windows
   web.on("/hotspot-detect.html", portalRedirect);    // iOS / macOS
   web.on("/library/test/success.html", portalRedirect);  // iOS
-  web.onNotFound([]() { web.send(200, "text/html", PORTAL_HTML); });
+  web.onNotFound([]() { web.send(200, "text/html", portalPage()); });
   web.on("/save-wifi", HTTP_POST, []() {
-    String ssid = web.arg("ssid");
+    String ssid = web.arg("ssid"); ssid.trim();   // typed name wins
+    if (!ssid.length()) ssid = web.arg("pick");   // otherwise the picked one
     String pass = web.arg("pass");
-    if (ssid.length() == 0) { web.send(400, "text/html", "<h1>Missing SSID</h1>"); return; }
+    if (ssid.length() == 0) { web.send(400, "text/html", "<h1>Missing Wi-Fi name</h1><p><a href=/>Back</a></p>"); return; }
     saveWifiCfg(ssid, pass);
-    web.send(200, "text/html", "<h1>Saved! Rebooting...</h1><p>Connect to your WiFi and find the device at c3adblock.local</p>");
+    web.send(200, "text/html", "<meta name=viewport content='width=device-width,initial-scale=1'><h1>Saved! Restarting...</h1><p>Joining <b>" + htmlEscape(ssid) +
+             "</b>. Switch your phone back to your Wi-Fi, then open <b>c3adblock.local</b>. If the name was wrong, the setup network comes back in about 4 minutes.</p>");
     delay(1500);
     ESP.restart();
   });
@@ -2666,6 +2776,16 @@ void setup() {
   loadFwCfg();
   fwTrialBoot();  // may switch back to the previous firmware and restart
 
+  // Hold BOOT (GPIO9) while plugging in: forget Wi-Fi, go straight to setup.
+  pinMode(9, INPUT_PULLUP);
+  if (digitalRead(9) == LOW) {
+    delay(60);
+    if (digitalRead(9) == LOW) {
+      LittleFS.remove("/wifi.cfg");
+      diagLog("BOOT held at power-on: forgot Wi-Fi");
+    }
+  }
+
   loadAuth();
   loadCustom();
   loadBanned();
@@ -2679,15 +2799,20 @@ void setup() {
   LOGN("[cfg] dashboard password: " + authPassword);
 
   if (!connectWiFi()) {
-    // Power-cut recovery: the board usually boots faster than the router.
-    // With a saved network, keep retrying for ~3 minutes before falling back
-    // to the setup portal (which itself keeps retrying in the background).
+    // A wrong password shows up as an auth failure: two of those and the
+    // setup network opens (~30 s). "Network not found" usually means the
+    // router is still starting after a power cut: 3 more tries (~1 min),
+    // then the setup network, which keeps retrying the saved Wi-Fi every
+    // minute and switches back by itself as soon as it's there.
     if (hasSavedWifi()) {
-      for (int i = 0; i < 10 && WiFi.status() != WL_CONNECTED; i++) {
-        LOG("[wifi] retry %d/10 in 5 s (router may still be booting)\n", i + 1);
+      int authFails = reasonIsAuthFail(lastConnectReason) ? 1 : 0;
+      for (int i = 0; i < 3 && WiFi.status() != WL_CONNECTED && authFails < 2; i++) {
+        LOG("[wifi] retry %d/3 in 5 s\n", i + 1);
         delay(5000);
-        connectWiFi();
+        if (!connectWiFi() && reasonIsAuthFail(lastConnectReason)) authFails++;
       }
+      if (WiFi.status() != WL_CONNECTED)
+        diagLog("Couldn't join saved Wi-Fi (%s), opening setup network", wifiReasonStr(lastConnectReason));
     }
     if (WiFi.status() != WL_CONNECTED) {
 #ifndef SINGLE_APP
@@ -2719,6 +2844,8 @@ void setup() {
   web.on("/healthreset", handleHealthReset);
   web.on("/fwcheck", handleFwCheck);
   web.on("/fwauto", handleFwAuto);
+  web.on("/pause", handlePause);
+  web.on("/resume", handleResume);
   web.on("/ban", handleBan);
   web.on("/addblock", handleAddBlock);
   web.on("/unblock", handleUnblock);
@@ -2780,6 +2907,30 @@ void setup() {
   LOGN("DNS :53 (UDP+TCP) + dashboard :80 + OTA up");
   setTask("running");
   lastServiceMs = millis();
+  // The clean (re)associate at boot fires one disconnect event: not a drop.
+  dWifiDrops = 0; dWifiDropFlag = false; dWifiDownSinceMs = 0;
+}
+
+// Re-bind everything tied to the Wi-Fi interface after it comes back:
+// UDP sockets and mDNS can stop receiving across an outage even after the
+// link reports connected again (fix from upstream).
+static void rebindNetServices() {
+  dnsServer.stop();
+  upstream.stop();
+  tcpUpstream.stop();
+  if (tcpDnsClient) tcpDnsClient.stop();
+  dnsServer.begin(DNS_PORT);
+  upstream.begin(0);
+  tcpUpstream.begin(0);
+  tcpDnsServer.begin();
+  if (dhcpEnabled) { dhcpSock.stop(); initDhcpPool(); dhcpSock.begin(DHCP_PORT); }
+  MDNS.end();
+  if (MDNS.begin("c3adblock")) MDNS.addService("http", "tcp", 80);
+  pinOwnDns();
+  // Upstream replies to the old socket are gone: let those lookups be
+  // answered by the device's own retry instead of waiting out the timeout.
+  for (int i = 0; i < MAX_PENDING; i++) pending[i].active = false;
+  pendingCount = 0;
 }
 
 static bool inNightWindow() {
@@ -2819,6 +2970,23 @@ void loop() {
     lastSecMs = millis();
     rtcUptimeS = millis() / 1000;
     fwTrialTick();
+    if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) {
+      blockingOn = true; resumeAt = 0;
+      diagLog("Blocking resumed (pause ended)");
+    }
+    // Hold BOOT for 5 s while running: forget Wi-Fi and open the setup
+    // network (for moving the board to another Wi-Fi or fixing a typo).
+    static uint8_t bootHeldS = 0;
+    if (digitalRead(9) == LOW) {
+      if (++bootHeldS >= 5) {
+        diagLog("BOOT held 5 s: forgetting Wi-Fi");
+        LittleFS.remove("/wifi.cfg");
+        delay(300);
+        ESP.restart();
+      }
+    } else {
+      bootHeldS = 0;
+    }
     static uint32_t lastDnsPinMs = 0;
     if (WiFi.status() == WL_CONNECTED && millis() - lastDnsPinMs >= 60000UL) {
       lastDnsPinMs = millis();
@@ -2833,9 +3001,21 @@ void loop() {
     diagLog("Wi-Fi lost: %s (reason %u), signal was %d dBm", wifiReasonStr(dWifiLastReason),
             (unsigned)dWifiLastReason, (int)WiFi.RSSI());
   }
-  if (dWifiDownSinceMs && WiFi.status() == WL_CONNECTED) {
+  if (dWifiDownSinceMs && WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
     diagLog("Wi-Fi back after %lu s", (unsigned long)((millis() - dWifiDownSinceMs) / 1000));
     dWifiDownSinceMs = 0;
+    rebindNetServices();  // sockets + mDNS go deaf across an outage
+  }
+  // A radio that stays offline ~5 min is usually wedged: restart cleanly.
+  {
+    static uint32_t offlineSince = 0;
+    if (WiFi.status() == WL_CONNECTED) offlineSince = 0;
+    else if (!offlineSince) offlineSince = millis();
+    else if (millis() - offlineSince > 300000UL) {
+      diagLog("No Wi-Fi for 5 min, restarting to recover the radio");
+      delay(300);
+      ESP.restart();
+    }
   }
 
   // Reconnect WiFi if the AP/router rebooted (connectWiFi() only ran at boot).
