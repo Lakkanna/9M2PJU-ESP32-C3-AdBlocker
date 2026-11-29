@@ -28,6 +28,10 @@ button{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6
 button:hover{background:#30363d;border-color:#8b949e}
 button.primary{background:#238636;border-color:#2ea043;color:#fff}
 button.primary:hover{background:#2ea043}
+button:disabled,select:disabled{opacity:.5;cursor:not-allowed}
+button.busybtn{opacity:.8;cursor:progress}
+button.busybtn::after{content:'';display:inline-block;width:10px;height:10px;margin-left:8px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite;vertical-align:-1px}
+@keyframes spin{to{transform:rotate(360deg)}}
 
 .b{color:#f85149}.a{color:#3fb950}.ban{color:#f85149}
 .tag{background:#30363d;border-radius:4px;padding:2px 6px;font-size:11px;font-weight:600}
@@ -231,7 +235,22 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
     <div>9M2PJU ESP32-C3 AdBlocker &middot; <a href="https://github.com/Lakkanna/9M2PJU-ESP32-C3-AdBlocker" target="_blank" rel="noopener">GitHub</a> &middot; <a href="https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/" target="_blank" rel="noopener">Web Flasher</a></div>
   </footer>
 </div><script>
-let T='',BUSY=0,PN=0;
+let T='',BUSY=0,PN=0,ACT=0;
+// Every button action sends the CSRF token. While one is waiting for the
+// board (which handles one request at a time), the clicked button shows a
+// spinner and all action buttons are disabled, so repeated clicks can't
+// queue up more requests; the same request is never sent twice at once.
+const _fetch=window.fetch.bind(window),INF={};
+function actCtl(on){document.querySelectorAll('main button,main select,.wrap button,.wrap select').forEach(b=>{if(on)b.disabled=true;else b.disabled=false})}
+window.fetch=function(u,o){
+  let isAct=o&&o.headers&&('X-CSRF-Token' in o.headers);
+  if(!isAct)return _fetch(u,o);
+  let key=(o.method||'GET')+' '+u;
+  if(INF[key])return INF[key];
+  let el=document.activeElement;if(el&&el.tagName==='BUTTON')el.classList.add('busybtn');
+  ACT++;actCtl(true);
+  let p=_fetch(u,o).finally(()=>{delete INF[key];if(el)el.classList.remove('busybtn');if(--ACT<=0){ACT=0;actCtl(false)}});
+  INF[key]=p;return p};
 // The board serves one request at a time. Poll one request after the other
 // (never a new one while the last is still waiting), give up on a poll
 // after 8 s, and stop polling while a long action (flash, fetch, update
@@ -247,7 +266,7 @@ if(s.token)T=s.token;
 host.textContent='@ '+s.ip;
 if(s.version)fwver.textContent='v'+s.version;
 sys.innerHTML=[['Total blocked',fmt(s.blocked),'b'],['Total allowed',fmt(s.allowed),'a'],['Blocklist',fmt(s.domains)+' domains',''],
-['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.5')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
+['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.6')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
 ['FS',s.fstotal?Math.round(s.fsused/1024)+' / '+Math.round(s.fstotal/1024)+' KB':'—',''],
 ['Clients',s.clients.length,''],['Pending',s.pending||0,''],['Bloom',s.bloom||'off',''],
 ['Blocklist sig',(s.blsig||'unverified')+(s.sigreq?' (required)':''),''],
