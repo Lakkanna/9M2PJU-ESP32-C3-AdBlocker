@@ -33,6 +33,26 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.0**: firmware updates over Wi-Fi. New web-flasher layout
+  (`env:c3-ota`, `partitions-ota.csv`): two firmware slots + a 1.44 MB
+  blocklist area holding one copy of the list (the old list is removed
+  first when two don't fit). CI signs `firmware.bin` (ECDSA P-256,
+  `FIRMWARE_SIGN_KEY` secret, key in `src/firmware_pubkey.h`) and publishes it
+  on the `firmware` release; boards check nightly, verify the signature,
+  install into the idle slot, and switch back to the old firmware if the new
+  one can't get online or keeps restarting. Dashboard: auto-update toggle,
+  "Check now", link to this fork's web flasher; flasher page gains an
+  "Update, keep settings" button. Includes everything below.
+- **v1.3.2** (folded into v1.4.0): Health panel on the dashboard (`/health.json`): why lookups
+  failed (Wi-Fi drops with reason, upstream timeouts, DNS pauses and what
+  caused them, crash/restart breadcrumb), recent failed and blocked names,
+  downloadable report. Reliability fixes: lookups are never turned away when
+  busy (64 upstream slots plus a waiting line in RAM), Cloudflare fallback
+  and a third try before giving up, random verified upstream IDs, all queued
+  queries drained per loop, Wi-Fi modem sleep off, the board's own lookups no
+  longer loop through the router, DNS keeps working during the blocklist
+  download. Blocklist auto-update can be switched off, and daily updates run
+  in a night window whose start hour is set on the dashboard.
 - **v1.2.0** — bloom observability + build-time FPR guard: firmware logs
   theory FPR at boot and exposes `bloomChecks/bloomMisses/flashChecks/
   bloomPass/bloomFprTheory` in `/stats.json`; `build_blocklist.py` gains

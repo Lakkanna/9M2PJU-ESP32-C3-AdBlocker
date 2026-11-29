@@ -48,8 +48,15 @@ code{background:#21262d;border-radius:4px;padding:2px 6px;font-size:13px}
 <p class="sub">Flash directly from your browser — no software install needed.</p>
 
 <div class="flash-box">
+<p><b>New board, or moving an older board to Wi-Fi updates</b> (erases everything: you set up Wi-Fi again and get a new dashboard password)</p>
 <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
 <p>Click <b>CONNECT</b> and select your ESP32-C3's serial port.</p>
+</div>
+
+<div class="flash-box">
+<p><b>Repair or update a board that already gets Wi-Fi updates</b> (v1.4.0 or newer; keeps Wi-Fi, password and custom domains)</p>
+<esp-web-install-button manifest="manifest-update.json"><button slot="activate" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:10px 18px;font-size:14px;cursor:pointer">Update, keep settings</button></esp-web-install-button>
+<p>Boards on v1.4.0+ normally update themselves at night; use this only if one stopped working.</p>
 </div>
 
 <div class="warn">

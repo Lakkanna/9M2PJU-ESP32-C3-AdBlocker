@@ -51,6 +51,15 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
 .sponsor-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:6px;font-size:12px;text-decoration:none;font-weight:600}
 .bmac-btn{background:#ffdd00;color:#000}.pp-btn{background:#0070ba;color:#fff}
 
+.hl{color:#f0883e;font-weight:600}
+.verdict{font-size:14px;line-height:1.6;margin-bottom:10px}
+.verdict div{padding:6px 10px;border-radius:6px;margin-bottom:6px;background:#1c2128;border-left:3px solid #8b949e}
+.verdict .ok{border-left-color:#3fb950}.verdict .warn{border-left-color:#f0883e}
+.mini{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:12px}
+.mini div{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:8px 10px}
+.mini b{display:block;font-size:15px}.mini span{color:#8b949e;font-size:11px}
+.loglist{max-height:220px;overflow-y:auto;font-family:monospace;font-size:12px;border:1px solid #30363d;border-radius:6px;padding:6px 8px;margin-bottom:10px}
+.loglist div{padding:2px 0;border-bottom:1px solid #21262d}.loglist .t{color:#8b949e;margin-right:8px}
 @media(max-width:640px){
   header{padding:10px 14px}
   .wrap{padding:12px 10px}
@@ -77,6 +86,20 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
   <div class=cards id=sys></div>
 
   <div class=panel>
+    <div class=panel-head><h2>Health</h2>
+      <span><button onclick=dlReport()>Download report</button> <button onclick=clearHealth()>Clear counters</button></span></div>
+    <div class=verdict id=hverdict>checking...</div>
+    <div class=mini id=hmini></div>
+    <div style="font-weight:600;font-size:11px;color:#8b949e;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">Events</div>
+    <div class=loglist id=hev></div>
+    <div style="font-weight:600;font-size:11px;color:#8b949e;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">Lookups that failed</div>
+    <div class=loglist id=hfail></div>
+    <div style="font-weight:600;font-size:11px;color:#8b949e;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">Recently blocked</div>
+    <div class=loglist id=hblk></div>
+    <div class=hint>Google and YouTube names are shown in <span class=hl>orange</span>. When a site misbehaves, open this panel right away, or tap <b>Download report</b> and share it.</div>
+  </div>
+
+  <div class=panel>
     <div class=panel-head><h2>Connected Clients</h2></div>
     <div class=table-wrap>
       <table id=ct><thead><tr><th>Client IP</th><th>MAC Address</th><th>Blocked</th><th>Allowed</th><th>Action</th></tr></thead><tbody></tbody></table>
@@ -99,11 +122,14 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
     <div class="row row-full" style="margin-bottom:6px">
       <input id=uurl placeholder="https://github.com/Lakkanna/9M2PJU-ESP32-C3-AdBlocker/releases/download/blocklist/blocklist.bin" class=flex-1>
       <div class=inline-controls>
+        <select id=uauto><option value=1>Auto: On</option><option value=0>Auto: Off</option></select>
         <span style="display:inline-flex;align-items:center;gap:4px;color:#8b949e;font-size:13px">every <input id=uiv size=2 value=24 style="width:48px;text-align:center"> h</span>
+        <span style="display:inline-flex;align-items:center;gap:4px;color:#8b949e;font-size:13px">from <select id=uhr></select></span>
         <button onclick=saveUpd()>Save</button>
         <button class=primary onclick=fetchNow()>Fetch now</button>
       </div>
     </div>
+    <div class=hint>Auto Off: the list only changes when you press <b>Fetch now</b> or upload one. Daily updates run in a 3-hour window starting at the chosen hour (needs internet time; otherwise every N hours from power-on).</div>
     <div class=hint>Last update status: <span id=ustat style="color:#c9d1d9">&mdash;</span></div>
     <div class=hint>Signature: <span id=sigst style="color:#c9d1d9">&mdash;</span>
       <button onclick=toggleSigReq() style="margin-left:8px">Toggle require-signed</button></div>
@@ -168,7 +194,15 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
 
     <hr class=div>
 
-    <div style="font-weight:600;font-size:11px;color:#8b949e;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">Firmware OTA Update</div>
+    <div style="font-weight:600;font-size:11px;color:#8b949e;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">Firmware Updates</div>
+    <div class="row row-full" id=fwota>
+      <button onclick=toggleFwAuto()>Toggle auto-update</button>
+      <span id=fwautost class=tag></span>
+      <button class=primary onclick=fwCheck()>Check for update now</button>
+    </div>
+    <div class=hint id=fwinfo></div>
+    <div class=hint>New firmware installs itself at night (same window as the blocklist), is signature-checked, and switches back to the old version if it can't get online. Recovery or first install: <a href="https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/" target="_blank" rel="noopener" style="color:#58a6ff">open the web flasher</a> on a laptop (Chrome/Edge, board on USB).</div>
+    <div style="font-weight:600;font-size:11px;color:#8b949e;margin:10px 0 6px;text-transform:uppercase;letter-spacing:0.5px">Manual firmware upload</div>
     <form id=fwf class="row row-full">
       <input type=file id=fwb accept=.bin class=flex-1>
       <button class=primary>Flash firmware</button>
@@ -182,7 +216,7 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
       <a href="https://buymeacoffee.com/9m2pju" target="_blank" rel="noopener" class="sponsor-btn bmac-btn">☕ Buy Me a Coffee</a>
       <a href="https://paypal.me/9m2pju" target="_blank" rel="noopener" class="sponsor-btn pp-btn">Donate with PayPal</a>
     </div>
-    <div>9M2PJU ESP32-C3 AdBlocker &middot; <a href="https://github.com/9M2PJU/9M2PJU-ESP32-C3-AdBlocker" target="_blank" rel="noopener">GitHub</a> &middot; <a href="https://9m2pju.github.io/9M2PJU-ESP32-C3-AdBlocker/" target="_blank" rel="noopener">Web Flasher</a></div>
+    <div>9M2PJU ESP32-C3 AdBlocker &middot; <a href="https://github.com/Lakkanna/9M2PJU-ESP32-C3-AdBlocker" target="_blank" rel="noopener">GitHub</a> &middot; <a href="https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/" target="_blank" rel="noopener">Web Flasher</a></div>
   </footer>
 </div><script>
 let T='';
@@ -194,7 +228,7 @@ T=s.token||'';
 host.textContent='@ '+s.ip;
 if(s.version)fwver.textContent='v'+s.version;
 sys.innerHTML=[['Total blocked',fmt(s.blocked),'b'],['Total allowed',fmt(s.allowed),'a'],['Blocklist',fmt(s.domains)+' domains',''],
-['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.3.1')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
+['WiFi Signal',s.rssi+' dBm',''],['Temp',s.temp+' C',''],['TX Power',(s.txpower||'8.5')+' dBm',''],['Firmware','v'+(s.version||'1.4.0')+(s.single_app?' (single-app)':''),''],['Free RAM',Math.round(s.heap/1024)+' KB',''],['Uptime',s.uptime,''],
 ['FS',s.fstotal?Math.round(s.fsused/1024)+' / '+Math.round(s.fstotal/1024)+' KB':'—',''],
 ['Clients',s.clients.length,''],['Pending',s.pending||0,''],['Bloom',s.bloom||'off',''],
 ['Blocklist sig',(s.blsig||'unverified')+(s.sigreq?' (required)':''),''],
@@ -207,18 +241,26 @@ ct.tBodies[0].innerHTML=s.clients.sort((a,b)=>(b.blocked+b.allowed)-(a.blocked+a
 cl.tBodies[0].innerHTML=s.custom.map(d=>`<tr><td>${esc(d)}</td><td style=text-align:right><button onclick="fetch('/unblock?d=${encodeURIComponent(d)}',{headers:H()}).then(load)">remove</button></td></tr>`).join('')||'<tr><td style=color:#8b949e>none yet</td></tr>';
 if(document.activeElement!=uurl)uurl.value=s.upurl||'';
 if(document.activeElement!=uiv)uiv.value=s.upiv||24;
+if(!uhr.options.length)for(let i=0;i<24;i++)uhr.add(new Option((i<10?'0':'')+i+':00',i));
+if(document.activeElement!=uauto)uauto.value=s.upauto===false?'0':'1';
+if(document.activeElement!=uhr)uhr.value=s.uphour!=null?s.uphour:2;
 ustat.textContent=s.upstat||'—';
 sigst.textContent=((s.blsig||'unverified')+(s.sigreq?' — required':' — optional')+(s.keyid?' ('+s.keyid+')':''))||'—';
 dhcpst.textContent=s.dhcp?'ON':'OFF';
 dhcpst.style.color=s.dhcp?'#3fb950':'#8b949e';
 cnamest.textContent=s.cname?'ON':'OFF';cnamest.style.color=s.cname?'#3fb950':'#8b949e';
 wifi.textContent=s.wifi||'—';
+fwautost.textContent=s.single_app?'USB only':(s.fwauto?'ON':'OFF');fwautost.style.color=s.fwauto&&!s.single_app?'#3fb950':'#8b949e';
+fwinfo.textContent=s.single_app?'This board uses the USB-only layout. Reflash it once with the web flasher (erase) to get updates over Wi-Fi.':('Installed v'+s.version+(s.fwavail?' · latest v'+s.fwavail:'')+' · '+(s.fwstat||''));
+fwota.style.display=s.single_app?'none':'';fwf.style.display=s.single_app?'none':'';
 if(document.activeElement!=txsel && s.txpower)txsel.value=s.txpower;}
 function addDom(){let d=dom.value.trim();if(d){fetch('/addblock?d='+encodeURIComponent(d),{headers:H()}).then(()=>{dom.value='';load()})}}
-function saveUpd(){let u=uurl.value.trim();if(u&&u.indexOf('://')<0)u='https://'+u;fetch('/setupdate?u='+encodeURIComponent(u)+'&h='+(parseInt(uiv.value)||24),{headers:H()}).then(load)}
+function saveUpd(){let u=uurl.value.trim();if(u&&u.indexOf('://')<0)u='https://'+u;fetch('/setupdate?u='+encodeURIComponent(u)+'&h='+(parseInt(uiv.value)||24)+'&a='+uauto.value+'&hr='+uhr.value,{headers:H()}).then(load)}
 function fetchNow(){ustat.textContent='fetching...';fetch('/fetchnow',{headers:H()}).then(r=>r.text()).then(t=>{ustat.textContent=t;load()})}
 function toggleDhcp(){fetch('/dhcp',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function toggleCname(){fetch('/cname',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
+function toggleFwAuto(){fetch('/fwauto',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
+function fwCheck(){fwinfo.textContent='checking... (if a new version installs, the board restarts in about a minute)';fetch('/fwcheck',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;setTimeout(load,1500)}).catch(()=>{fwinfo.textContent='board is restarting with the new firmware...'})}
 function toggleSigReq(){fetch('/sigrequire',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function saveWifi(){let s=wssid.value.trim(),p=wpass.value.trim();if(!s){wmsg.textContent='enter SSID';return}
 wmsg.textContent='saving...';fetch('/setwifi',{method:'POST',headers:Object.assign({'Content-Type':'application/x-www-form-urlencoded'},H()),body:'ssid='+encodeURIComponent(s)+'&pass='+encodeURIComponent(p)}).then(r=>r.text()).then(t=>{wmsg.textContent=t;})}
@@ -233,7 +275,33 @@ let fd=new FormData();fd.append('f',f);let g=sgf.files[0];if(g)fd.append('g',g);
 try{let r=await fetch('/upload',{method:'POST',headers:H(),body:fd});upmsg.textContent=r.ok?await r.text():'failed: '+await r.text();}
 catch(_){upmsg.textContent='upload failed';}
 blf.value='';sgf.value='';setTimeout(load,600);};
-load();setInterval(load,3000);
+let HJ=null;
+const GY=/google|youtube|gstatic|ggpht|ytimg|googlevideo|googleapis|gvt1|gvt2|doubleclick|youtu\.be/;
+function nm(d){return GY.test(d)?`<span class=hl>${esc(d)}</span>`:esc(d)}
+function dur(s){s=Math.floor(s);let d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+(h?h+'h ':'')+m+'m'}
+function loadHealth(){fetch('/health.json').then(r=>r.json()).then(h=>{HJ=h;
+let w=[];
+if(h.reset&&h.reset!='power on'&&h.reset!='software restart'&&h.reset!='USB reset')w.push(`The board restarted by itself (${esc(h.reset)}). The first event below says what it was doing.`);
+if(h.wifiDrops)w.push(`Wi-Fi dropped ${h.wifiDrops} time(s), last because: ${esc(h.wifiReason)}. Every site fails until it reconnects. Move the board nearer the router or raise TX power.`);
+if(h.droppedFull)w.push(`The board ran out of RAM ${fmt(h.droppedFull)} time(s) with ${h.pendingMax}+ lookups waiting, and had to drop some.`);
+if(h.timeouts)w.push(`${fmt(h.timeouts)} lookup(s) got no answer from Quad9 or Cloudflare. That usually means the internet line or the board's Wi-Fi lost packets.`);
+if(h.stallMax>=1000)w.push(`The board stopped answering for ${(h.stallMax/1000).toFixed(1)} s while doing: ${esc(h.stallWhat)} (${esc(h.stallAt)}).`);
+if(h.rttAvg>300)w.push(`Internet lookups are slow: ${h.rttAvg} ms on average.`);
+hverdict.innerHTML=w.length?w.map(x=>`<div class=warn>${x}</div>`).join(''):`<div class=ok>No problems seen in the last ${dur(h.upS)}. ${fmt(h.queries)} lookups handled.</div>`;
+hmini.innerHTML=[['Lookups',fmt(h.queries)],['Answered by Quad9 / Cloudflare',fmt(h.answered[0])+' / '+fmt(h.answered[1])],
+['Re-asked Cloudflare',fmt(h.retried)],['No answer',fmt(h.timeouts)],['Waited in line / dropped',fmt(h.queued||0)+' / '+fmt(h.droppedFull)],['Longest line',h.waitPeak||0],
+['Answer time avg / max',h.rttAvg+' / '+h.rttMax+' ms'],['Busiest moment',h.pendingPeak+' of '+h.pendingMax+' slots'],
+['Longest pause',h.stallMax?(h.stallMax/1000).toFixed(1)+' s ('+esc(h.stallWhat)+')':'none'],['Wi-Fi drops',h.wifiDrops],
+['Signal',h.rssi+' dBm'],['Lowest free RAM',Math.round(h.heapMin/1024)+' KB'],['Last restart',esc(h.reset)],
+['Clock',esc(h.now)],['Last blocklist update',esc(h.lastUpdate)]]
+.map(c=>`<div><b>${c[1]}</b><span>${c[0]}</span></div>`).join('');
+hev.innerHTML=h.events.map(e=>`<div><span class=t>${esc(e.t)}</span>${GY.test(e.m)?`<span class=hl>${esc(e.m)}</span>`:esc(e.m)}</div>`).join('')||'<div>none</div>';
+hfail.innerHTML=h.failed.map(e=>`<div><span class=t>${esc(e.t)}</span>${nm(e.d)} <span class=t>${esc(e.ip)}</span></div>`).join('')||'<div>none</div>';
+hblk.innerHTML=h.blockedRecent.map(e=>`<div><span class=t>${esc(e.t)}</span>${nm(e.d)} <span class=t>${esc(e.ip)}</span></div>`).join('')||'<div>none</div>';
+}).catch(()=>{hverdict.innerHTML='<div class=warn>Could not read health data.</div>'})}
+function dlReport(){if(!HJ)return;let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(HJ,null,1)],{type:'application/json'}));a.download='c3adblock-health.json';document.body.appendChild(a);a.click();a.remove()}
+function clearHealth(){if(confirm('Clear the health counters and logs?'))fetch('/healthreset',{headers:H()}).then(loadHealth)}
+load();setInterval(load,3000);loadHealth();setInterval(loadHealth,10000);
 </script></body></html>)HTML";
 
 const char PORTAL_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
