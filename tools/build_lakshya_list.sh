@@ -10,7 +10,8 @@ python3 tools/build_blocklist.py "$1" \
   https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-onlydomains.txt \
   lists/extra-block.txt \
   --allow lists/allow.txt \
-  --must-work lists/must-work.txt
+  --must-work lists/must-work.txt \
+  --max-domains 250000
 # Sanity: a real list is > 100k domains; refuse to publish a tiny one
 # (e.g. a source download that silently failed).
 n=$(python3 -c "import sys,struct;d=open(sys.argv[1],'rb').read();print(struct.unpack('<I',d[6:10])[0])" "$1")

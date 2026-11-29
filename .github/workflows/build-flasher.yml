@@ -1,16 +1,18 @@
 name: Build firmware + web flasher
 
-# Builds the single-app (max-blocklist) firmware with today's home list and
+# Builds the over-the-air firmware (env:c3-ota) with today's home list and
 # commits the web-flasher files to docs/ on the same branch, so GitHub Pages
 # (Settings -> Pages -> main /docs) serves a one-click browser flasher:
 #   https://lakkanna.github.io/9M2PJU-ESP32-C3-AdBlocker/
 # On main, docs/build-status.txt records the result (and the error tail on
 # failure); on other branches the build only checks that everything compiles.
+# On main it also signs firmware.bin with the FIRMWARE_SIGN_KEY secret and
+# publishes it on the "firmware" release, where boards pick it up over Wi-Fi.
 
 on:
   push:
     branches: [main, 'claude/**']
-    paths: ['src/**', 'platformio.ini', 'partitions-single.csv', 'lists/**', 'tools/**', '.github/workflows/build-flasher.yml']
+    paths: ['src/**', 'platformio.ini', 'partitions-single.csv', 'partitions-ota.csv', 'lists/**', 'tools/**', '.github/workflows/build-flasher.yml']
   workflow_dispatch:
 
 permissions:
@@ -39,23 +41,26 @@ jobs:
             python3 tools/test_build_blocklist.py
             mkdir -p data
             bash tools/build_lakshya_list.sh data/blocklist.bin
+            pio run -e c3-ota
+            pio run -e c3-ota -t buildfs
             pio run -e c3-single
-            pio run -e c3-single -t buildfs
           } 2>&1 | tee build.log
 
       - name: Prepare flasher files
         if: steps.build.outcome == 'success'
         run: |
-          B=.pio/build/c3-single
+          B=.pio/build/c3-ota
           cp $B/bootloader.bin $B/partitions.bin $B/firmware.bin docs/
           cp $B/littlefs.bin docs/blocklist-fs.bin
+          cp "$(find ~/.platformio/packages -name boot_app0.bin | head -1)" docs/boot_app0.bin
           ESPTOOL=$(find ~/.platformio/packages -name esptool.py -path '*tool-esptoolpy*' | head -1)
-          # Offsets match partitions-single.csv (factory 0x10000, LittleFS 0x150000)
+          # Offsets match partitions-ota.csv (otadata 0xe000, app0 0x10000, LittleFS 0x290000)
           python3 "$ESPTOOL" --chip esp32c3 merge_bin -o docs/full-flash.bin \
             --flash_mode dio --flash_size 4MB \
-            0x0 docs/bootloader.bin 0x8000 docs/partitions.bin \
-            0x10000 docs/firmware.bin 0x150000 docs/blocklist-fs.bin
+            0x0 docs/bootloader.bin 0x8000 docs/partitions.bin 0xe000 docs/boot_app0.bin \
+            0x10000 docs/firmware.bin 0x290000 docs/blocklist-fs.bin
           VER=$(grep -oP 'FIRMWARE_VERSION = "\K[^"]+' src/main.cpp)
+          # Fresh install: everything (erase first).
           cat > docs/manifest.json <<JSON
           {
             "name": "C3 AdBlocker (Lakshya edition)",
@@ -67,14 +72,64 @@ jobs:
                 "parts": [
                   { "path": "bootloader.bin", "offset": 0 },
                   { "path": "partitions.bin", "offset": 32768 },
+                  { "path": "boot_app0.bin", "offset": 57344 },
                   { "path": "firmware.bin", "offset": 65536 },
-                  { "path": "blocklist-fs.bin", "offset": 1376256 }
+                  { "path": "blocklist-fs.bin", "offset": 2686976 }
+                ]
+              }
+            ]
+          }
+          JSON
+          # Update only (boards already on the Wi-Fi-update layout): firmware
+          # into slot 0 + reset the slot selector; Wi-Fi, password and
+          # custom domains stay.
+          cat > docs/manifest-update.json <<JSON
+          {
+            "name": "C3 AdBlocker (Lakshya edition) - update, keep settings",
+            "version": "$VER",
+            "new_install_prompt_erase": false,
+            "builds": [
+              {
+                "chipFamily": "ESP32-C3",
+                "parts": [
+                  { "path": "boot_app0.bin", "offset": 57344 },
+                  { "path": "firmware.bin", "offset": 65536 }
                 ]
               }
             ]
           }
           JSON
           ls -l docs/
+
+      - name: Publish signed firmware for Wi-Fi updates
+        if: steps.build.outcome == 'success' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FW_KEY: ${{ secrets.FIRMWARE_SIGN_KEY }}
+        run: |
+          if [ -z "$FW_KEY" ]; then
+            echo "::warning::FIRMWARE_SIGN_KEY secret is not set, so boards will not get this firmware over Wi-Fi"
+            exit 0
+          fi
+          mkdir -p fwrel
+          cp .pio/build/c3-ota/firmware.bin fwrel/
+          umask 077
+          printf '%s\n' "$FW_KEY" > "$RUNNER_TEMP/fw.key"
+          python3 tools/sign_blocklist.py sign fwrel/firmware.bin "$RUNNER_TEMP/fw.key" --out fwrel/firmware.bin.sig
+          rm -f "$RUNNER_TEMP/fw.key"
+          VER=$(grep -oP 'FIRMWARE_VERSION = "\K[^"]+' src/main.cpp)
+          SIZE=$(stat -c %s fwrel/firmware.bin)
+          SHA=$(sha256sum fwrel/firmware.bin | cut -d' ' -f1)
+          printf '{"version":"%s","size":%s,"sha256":"%s"}\n' "$VER" "$SIZE" "$SHA" > fwrel/firmware.json
+          if ! gh release view firmware >/dev/null 2>&1; then
+            gh release create firmware --title "Firmware for Wi-Fi updates" --latest=false \
+              --notes "Published by .github/workflows/build-flasher.yml. Boards on the over-the-air layout install newer versions at night after checking the signature."
+          fi
+          # firmware.json last: a board that reads it mid-upload sees the old
+          # version, or a size/signature mismatch, and simply tries next night.
+          gh release upload firmware fwrel/firmware.bin fwrel/firmware.bin.sig --clobber
+          gh release upload firmware fwrel/firmware.json --clobber
+          echo "published v$VER ($SIZE bytes)"
 
       # Only main gets the generated docs/ committed back, so pull requests
       # stay a single commit. Branch builds just verify that everything compiles.

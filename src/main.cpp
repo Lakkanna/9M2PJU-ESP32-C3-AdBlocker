@@ -44,6 +44,11 @@
 #include <ArduinoOTA.h>
 #include "lwip/etharp.h"
 #include "lwip/netif.h"
+#include "lwip/dns.h"
+#include <esp_system.h>
+#include <esp_attr.h>
+#include <time.h>
+#include <stdarg.h>
 #include "mbedtls/sha256.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
@@ -52,9 +57,15 @@
 #include "secrets.h"
 #include "dashboard_html.h"
 #include "blocklist_pubkey.h"
+#include "firmware_pubkey.h"
+#include "esp_ota_ops.h"
 
 // ---- config ----
+// Upstream resolvers: Quad9 first; if it hasn't answered after
+// UPSTREAM_RETRY_MS the same query is re-sent to Cloudflare, so one slow or
+// lost packet no longer turns into a failed page load.
 static const IPAddress UPSTREAM(9, 9, 9, 9);
+static const IPAddress UPSTREAM2(1, 1, 1, 1);
 static const uint16_t DNS_PORT = 53;
 static const uint16_t DHCP_PORT = 67;
 static const char* BLOCKLIST_PATH = "/blocklist.bin";
@@ -63,15 +74,19 @@ static const size_t MAX_SIG_SIZE = 256;
 static const int HASH_BYTES = 5;
 static const uint64_t HASH_MASK = (1ULL << (HASH_BYTES * 8)) - 1;
 static const int DNS_BUF_SIZE = 1232;       // RFC 6891 max UDP DNS payload
-static const int MAX_PENDING = 32;          // concurrent outstanding upstream queries
+static const int MAX_PENDING = 64;          // concurrent outstanding upstream queries
+static const int PENDING_QMAX = 128;        // query bytes kept per slot for the fallback re-send
 static const int MAX_CLIENTS = 96;
 static const int MAX_CUSTOM = 200;
 static const int MAX_PATTERNS = 32;       // custom entries containing '*'
 static const int MAX_BAN = 32;
 static const int MAX_DHCP_LEASES = 32;
-static const uint32_t UPSTREAM_TIMEOUT_MS = 2000;
+static const uint32_t UPSTREAM_RETRY_MS = 700;     // no answer yet -> also ask UPSTREAM2
+static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both again
+static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
+static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.3.1";
+static const char* FIRMWARE_VERSION = "1.4.0";
 static const String DASHBOARD_ETAG = String("c3adb-v") + FIRMWARE_VERSION;
 
 // ---- WiFi TX power & thermal configuration ----
@@ -131,11 +146,167 @@ static void saveTxPowerCfg() {
 #define LOGN(...) Serial.println(__VA_ARGS__)
 #endif
 
+// ---- health diagnostics ----
+// Answers "why did a site fail to load?" from the dashboard (Health panel,
+// /health.json). Everything lives in RAM except a tiny crash breadcrumb in
+// RTC memory, which survives a crash/watchdog restart (not a power cut).
+static const int DIAG_EVENTS = 40;
+static const int DIAG_NAMES = 20;
+static const uint32_t STALL_COUNT_MS = 300;   // DNS not serviced this long = a stall
+static const uint32_t STALL_EVENT_MS = 1000;  // ...and this long also goes in the event log
+struct DiagEvent { uint32_t up; time_t at; char msg[64]; };
+struct DiagName { uint32_t up; time_t at; uint32_t ip; char name[52]; };
+static DiagEvent diagEv[DIAG_EVENTS];
+static int diagEvNext = 0, diagEvCount = 0;
+static DiagName diagBlocked[DIAG_NAMES], diagFailed[DIAG_NAMES];
+static int diagBlockedNext = 0, diagBlockedCount = 0, diagFailedNext = 0, diagFailedCount = 0;
+
+static uint32_t dDroppedFull = 0;      // query dropped: slots AND waiting line full
+static uint32_t dQueued = 0;           // query had to wait in line for a free slot
+static uint32_t dTimeouts = 0;         // neither upstream answered in time
+static uint32_t dRetried = 0;          // re-sent to the second upstream
+static uint32_t dAnswered[2] = {0, 0}; // answers per upstream (Quad9, Cloudflare)
+static uint32_t dLate = 0;             // answer arrived after we gave up
+static uint32_t dRttSumMs = 0, dRttCount = 0, dRttMaxMs = 0;
+static uint32_t dStalls = 0, dStallMaxMs = 0, dStallMaxUp = 0;
+static const char* dStallMaxWhat = "";
+static int dPendingPeak = 0;
+static volatile uint32_t dWifiDrops = 0;
+static volatile uint8_t dWifiLastReason = 0;
+static volatile bool dWifiDropFlag = false;
+static uint32_t dWifiDownSinceMs = 0;
+static String dResetReason = "unknown", dLastUpdate = "none yet";
+
+// Crash breadcrumb: what the board was doing when it last ran.
+RTC_NOINIT_ATTR uint32_t rtcMagic;
+RTC_NOINIT_ATTR uint32_t rtcUptimeS;
+RTC_NOINIT_ATTR char rtcTask[24];
+static const uint32_t RTC_MAGIC = 0xC3AD0132;
+
+static const char* curTask = "starting";
+static uint32_t lastServiceMs = 0;
+
+static bool timeValid() { return time(nullptr) > 1700000000; }
+
+static void diagLog(const char* fmt, ...) {
+  DiagEvent& e = diagEv[diagEvNext];
+  va_list ap; va_start(ap, fmt);
+  vsnprintf(e.msg, sizeof(e.msg), fmt, ap);
+  va_end(ap);
+  e.up = millis() / 1000;
+  e.at = timeValid() ? time(nullptr) : 0;
+  diagEvNext = (diagEvNext + 1) % DIAG_EVENTS;
+  if (diagEvCount < DIAG_EVENTS) diagEvCount++;
+  LOG("[health] %s\n", e.msg);
+}
+
+static void diagName(DiagName* ring, int& next, int& count, const char* name, uint32_t ip) {
+  DiagName& n = ring[next];
+  n.up = millis() / 1000;
+  n.at = timeValid() ? time(nullptr) : 0;
+  n.ip = ip;
+  strncpy(n.name, name, sizeof(n.name) - 1);
+  n.name[sizeof(n.name) - 1] = 0;
+  next = (next + 1) % DIAG_NAMES;
+  if (count < DIAG_NAMES) count++;
+}
+static void noteBlocked(const char* name, uint32_t ip) { diagName(diagBlocked, diagBlockedNext, diagBlockedCount, name, ip); }
+static void noteFailed(const char* name, uint32_t ip) { diagName(diagFailed, diagFailedNext, diagFailedCount, name, ip); }
+
+static void setTask(const char* t) {
+  if (t == curTask) return;
+  curTask = t;
+  strncpy(rtcTask, t, sizeof(rtcTask) - 1);
+  rtcTask[sizeof(rtcTask) - 1] = 0;
+}
+
+// Call whenever DNS gets serviced. A long gap since the previous call means
+// queries sat unanswered (and some were dropped) while curTask ran.
+static void serviceTick() {
+  uint32_t now = millis();
+  uint32_t gap = now - lastServiceMs;
+  if (lastServiceMs && gap >= STALL_COUNT_MS) {
+    dStalls++;
+    if (gap > dStallMaxMs) { dStallMaxMs = gap; dStallMaxUp = now / 1000; dStallMaxWhat = curTask; }
+    if (gap >= STALL_EVENT_MS) diagLog("DNS paused %.1f s (%s)", gap / 1000.0, curTask);
+  }
+  lastServiceMs = now;
+}
+
+static const char* resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "software restart";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog (froze)";
+    case ESP_RST_BROWNOUT: return "brownout (weak power)";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    case ESP_RST_EXT: return "reset pin";
+    default: return "other";
+  }
+}
+static const char* wifiReasonStr(uint8_t r) {
+  switch (r) {
+    case 2: case 6: case 7: return "router dropped us";
+    case 4: case 200: return "signal too weak (beacon lost)";
+    case 8: return "left network";
+    case 15: case 204: return "wrong password / handshake";
+    case 201: return "network not found";
+    case 202: return "auth failed";
+    case 203: return "association failed";
+    default: return "other";
+  }
+}
+
+static void diagBoot() {
+  esp_reset_reason_t r = esp_reset_reason();
+  dResetReason = resetReasonStr(r);
+  if (rtcMagic == RTC_MAGIC && r != ESP_RST_POWERON) {
+    rtcTask[sizeof(rtcTask) - 1] = 0;
+    diagLog("Restarted: %s, after %lu min up, while: %s", dResetReason.c_str(),
+            (unsigned long)(rtcUptimeS / 60), rtcTask);
+  } else {
+    diagLog("Started: %s", dResetReason.c_str());
+  }
+  rtcMagic = RTC_MAGIC;
+  rtcUptimeS = 0;
+  setTask("starting");
+}
+
+static void onWifiDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
+  // Runs in the WiFi event task: only touch volatile counters here.
+  dWifiDrops++;
+  dWifiLastReason = info.wifi_sta_disconnected.reason;
+  dWifiDropFlag = true;
+}
+
+// Keep the board's OWN lookups (blocklist download, NTP) off the router.
+// The router's DNS points back at this board, so a lookup made while the
+// board is busy waiting for it can never be answered.
+static void pinOwnDns() {
+  const ip_addr_t* cur = dns_getserver(0);
+  if (cur && ip_addr_get_ip4_u32(cur) == (uint32_t)UPSTREAM) return;
+  ip_addr_t d;
+  IP_ADDR4(&d, UPSTREAM[0], UPSTREAM[1], UPSTREAM[2], UPSTREAM[3]);
+  dns_setserver(0, &d);
+  IP_ADDR4(&d, UPSTREAM2[0], UPSTREAM2[1], UPSTREAM2[2], UPSTREAM2[3]);
+  dns_setserver(1, &d);
+}
+
+// Daily (or longer) updates wait for a 3-hour night window (default 2-5 AM,
+// set on the dashboard) once the clock is set, instead of running 24 h
+// after power-on (often mid-evening).
+static bool inUpdateWindow();
+
 // ---- forward declarations ----
+extern bool fwAutoUpdate;
+extern String fwStatus, fwAvailable;
 WebServer web(80);
 static const char* COLLECTED_HEADERS[] = {"Authorization", "If-None-Match", "Origin", "Referer", "X-CSRF-Token"};
 String updateUrl, updateStatus = "never";
 uint32_t updateIntervalH = 24, lastCheckMs = 0;
+bool autoUpdate = true;      // off = list only changes by "Fetch now" or upload
+int updateHour = 2;          // daily updates start in [updateHour, updateHour+3) local time
 static uint32_t lastDnsActivityMs = 0;
 bool dhcpEnabled = false;
 static void saveDhcpCfg();
@@ -523,6 +694,7 @@ static int sinkholeCnameReply(uint8_t* pkt, int len) {
   pkt[5] = 1;  // QDCOUNT=1 (we only keep the first question)
   pkt[4] = 0;
   cnameBlocked++;
+  noteBlocked(domain, 0);  // ip 0 = blocked by the CNAME check
   LOG("[cname] blocked cloaked alias for %s\n", domain);
   return buildBlocked(pkt, qend, qtype);
 }
@@ -536,43 +708,141 @@ struct Pending {
   uint32_t clientIP;
   uint16_t clientPort;
   uint16_t originalID;
+  uint16_t upID;        // random ID we used upstream (checked on reply)
   uint32_t sentMs;
   bool active;
+  uint8_t stage;         // 0 sent to UPSTREAM, 1 also UPSTREAM2, 2 both again
+  uint16_t qlen;        // 0 if the query was too big to keep for a re-send
+  uint8_t q[PENDING_QMAX];
+  char name[48];        // for the Health panel when it fails
 };
 Pending pending[MAX_PENDING];
 int pendingCount = 0;
+
+// When every slot is busy, a lookup waits in this line and is sent as soon
+// as a slot frees up (usually a few ms later). Nothing is turned away: the
+// line grows in RAM as needed and only stops at HEAP_FLOOR, which on a home
+// network would take hundreds of stuck lookups at once.
+struct WaitNode { WaitNode* next; uint32_t clientIP; uint16_t clientPort; uint16_t qlen; uint8_t q[1]; };
+static WaitNode *waitFirst = nullptr, *waitLast = nullptr;
+static int waitCount = 0, dWaitPeak = 0;
 
 static int findFreeSlot() {
   for (int i = 0; i < MAX_PENDING; i++) if (!pending[i].active) return i;
   return -1;
 }
+static uint16_t newUpstreamId() {
+  // Random, and unique among queries still waiting, so a late answer to an
+  // old query can never be handed to a newer one (the old fixed slot-number
+  // IDs could do that) and IDs can't be guessed by a spoofer.
+  for (;;) {
+    uint16_t id = (uint16_t)esp_random();
+    bool used = false;
+    for (int i = 0; i < MAX_PENDING; i++)
+      if (pending[i].active && pending[i].upID == id) { used = true; break; }
+    if (!used) return id;
+  }
+}
 static void expirePending() {
   uint32_t now = millis();
-  for (int i = 0; i < MAX_PENDING; i++)
-    if (pending[i].active && (now - pending[i].sentMs) > UPSTREAM_TIMEOUT_MS) {
-      pending[i].active = false;
-      pendingCount--;
+  for (int i = 0; i < MAX_PENDING; i++) {
+    Pending& p = pending[i];
+    if (!p.active) continue;
+    uint32_t age = now - p.sentMs;
+    if (p.stage == 0 && p.qlen && age >= UPSTREAM_RETRY_MS) {
+      p.stage = 1;
+      dRetried++;
+      upstream.beginPacket(UPSTREAM2, 53);
+      upstream.write(p.q, p.qlen);
+      upstream.endPacket();
+    } else if (p.stage == 1 && age >= UPSTREAM_RETRY2_MS) {
+      p.stage = 2;
+      dRetried++;
+      for (int k = 0; k < 2; k++) {
+        upstream.beginPacket(k ? UPSTREAM2 : UPSTREAM, 53);
+        upstream.write(p.q, p.qlen);
+        upstream.endPacket();
+      }
     }
+    if (age > UPSTREAM_TIMEOUT_MS) {
+      p.active = false;
+      pendingCount--;
+      dTimeouts++;
+      noteFailed(p.name, p.clientIP);
+      if (dTimeouts == 1 || dTimeouts % 50 == 0)
+        diagLog("No answer from Quad9 or Cloudflare for %s (%lu so far)", p.name, (unsigned long)dTimeouts);
+    }
+  }
 }
 static bool pollUpstream(uint8_t* buf, int bufSize) {
   int sz = upstream.parsePacket();
   if (sz <= 0) return false;
+  IPAddress from = upstream.remoteIP();
   int rlen = upstream.read(buf, bufSize);
-  if (rlen < 2) return true;
+  if (rlen < 12) return true;
+  int srv = (from == UPSTREAM) ? 0 : (from == UPSTREAM2) ? 1 : -1;
+  if (srv < 0) return true;  // not from a resolver we asked
   uint16_t replyID = (buf[0] << 8) | buf[1];
-  if (replyID >= MAX_PENDING || !pending[replyID].active) return true;
+  int slot = -1;
+  for (int i = 0; i < MAX_PENDING; i++)
+    if (pending[i].active && pending[i].upID == replyID) { slot = i; break; }
+  if (slot < 0) { dLate++; return true; }  // too late, or the other server already answered
+  Pending& p = pending[slot];
+  uint32_t rtt = millis() - p.sentMs;
+  dRttSumMs += rtt; dRttCount++;
+  if (rtt > dRttMaxMs) dRttMaxMs = rtt;
+  dAnswered[srv]++;
   // CNAME uncloaking: sinkhole replies that alias a blocked host.
   int newLen = sinkholeCnameReply(buf, rlen);
   if (newLen != rlen) { totalBlocked++; if (totalAllowed) totalAllowed--; rlen = newLen; }
   // Restore original query ID
-  buf[0] = (pending[replyID].originalID >> 8) & 0xFF;
-  buf[1] = pending[replyID].originalID & 0xFF;
-  dnsServer.beginPacket(pending[replyID].clientIP, pending[replyID].clientPort);
+  buf[0] = (p.originalID >> 8) & 0xFF;
+  buf[1] = p.originalID & 0xFF;
+  dnsServer.beginPacket(p.clientIP, p.clientPort);
   dnsServer.write(buf, rlen);
   dnsServer.endPacket();
-  pending[replyID].active = false;
+  p.active = false;
   pendingCount--;
   return true;
+}
+
+static void sendUpstream(int slot, uint8_t* buf, int qlen, uint32_t cip, uint16_t cport, const char* name) {
+  Pending& p = pending[slot];
+  p.originalID = (buf[0] << 8) | buf[1];
+  p.upID = newUpstreamId();
+  buf[0] = p.upID >> 8;
+  buf[1] = p.upID & 0xFF;
+  p.clientIP = cip;
+  p.clientPort = cport;
+  p.sentMs = millis();
+  p.stage = 0;
+  p.qlen = (qlen <= PENDING_QMAX) ? qlen : 0;
+  if (p.qlen) memcpy(p.q, buf, qlen);
+  strncpy(p.name, name, sizeof(p.name) - 1);
+  p.name[sizeof(p.name) - 1] = 0;
+  p.active = true;
+  pendingCount++;
+  if (pendingCount > dPendingPeak) dPendingPeak = pendingCount;
+  upstream.beginPacket(UPSTREAM, 53);
+  upstream.write(buf, qlen);
+  upstream.endPacket();
+}
+// Move queued lookups into slots as they free up, oldest first. A lookup is
+// always sent, however long it waited: if the device already asked again,
+// the extra answer is simply ignored by it.
+static void drainWaitQueue() {
+  while (waitFirst) {
+    int slot = findFreeSlot();
+    if (slot < 0) return;
+    WaitNode* w = waitFirst;
+    waitFirst = w->next;
+    if (!waitFirst) waitLast = nullptr;
+    waitCount--;
+    char domain[256]; uint16_t qtype = 0; int qend = w->qlen;
+    size_t dl = parseQuery(w->q, w->qlen, domain, &qtype, &qend);
+    sendUpstream(slot, w->q, w->qlen, w->clientIP, w->clientPort, dl ? domain : "?");
+    free(w);
+  }
 }
 
 static uint8_t dnsBuf[DNS_BUF_SIZE];
@@ -591,34 +861,59 @@ static bool handleDns() {
 
   Dev* c = getClient((uint32_t)cip);
   bool ban = c && c->banned;
-  bool blocked = ban || (dl && numHashes && isBlocked(domain, dl));
+  bool blocked = ban || (dl && isBlocked(domain, dl));
 
   if (blocked) {
     int rlen = buildBlocked(dnsBuf, qend, qtype);
     totalBlocked++;
     if (c) c->blocked++;
+    if (dl) noteBlocked(domain, (uint32_t)cip);
     dnsServer.beginPacket(cip, cport);
     dnsServer.write(dnsBuf, rlen);
     dnsServer.endPacket();
   } else {
     int slot = findFreeSlot();
-    if (slot < 0) return true;  // pending table full — drop query
-    uint16_t origID = (dnsBuf[0] << 8) | dnsBuf[1];
-    dnsBuf[0] = (slot >> 8) & 0xFF;
-    dnsBuf[1] = slot & 0xFF;
-    pending[slot].clientIP = (uint32_t)cip;
-    pending[slot].clientPort = cport;
-    pending[slot].originalID = origID;
-    pending[slot].sentMs = millis();
-    pending[slot].active = true;
-    pendingCount++;
-    upstream.beginPacket(UPSTREAM, 53);
-    upstream.write(dnsBuf, qlen);
-    upstream.endPacket();
+    if (slot < 0) {
+      // Every slot is waiting on the internet: queue it, don't drop it.
+      WaitNode* w = nullptr;
+      if (ESP.getFreeHeap() > HEAP_FLOOR + sizeof(WaitNode) + qlen)
+        w = (WaitNode*)malloc(sizeof(WaitNode) + qlen);
+      if (w) {
+        w->next = nullptr; w->clientIP = (uint32_t)cip; w->clientPort = cport; w->qlen = qlen;
+        memcpy(w->q, dnsBuf, qlen);
+        if (waitLast) waitLast->next = w; else waitFirst = w;
+        waitLast = w;
+        waitCount++;
+        dQueued++;
+        if (waitCount > dWaitPeak) dWaitPeak = waitCount;
+      } else {
+        // Only when RAM is nearly gone. Logged so it can't hide.
+        dDroppedFull++;
+        diagLog("Out of RAM: %d lookups waiting, dropped %s", MAX_PENDING + waitCount, dl ? domain : "?");
+        if (dl) noteFailed(domain, (uint32_t)cip);
+      }
+    } else {
+      sendUpstream(slot, dnsBuf, qlen, (uint32_t)cip, cport, dl ? domain : "?");
+    }
     totalAllowed++;
     if (c) c->allowed++;
   }
   return true;
+}
+
+// Answer everything that is already waiting, not one packet per loop: the
+// network stack only queues a handful of UDP packets per socket, and a page
+// like YouTube fires dozens of lookups at once. Packets that don't fit in
+// that queue are silently lost.
+static void dnsPump() {
+  serviceTick();
+  for (int i = 0; i < 24 && pollUpstream(dnsBuf, DNS_BUF_SIZE); i++) {}
+  for (int i = 0; i < 24 && handleDns(); i++) {
+    if (i % 4 == 3) pollUpstream(dnsBuf, DNS_BUF_SIZE);
+  }
+  for (int i = 0; i < 24 && pollUpstream(dnsBuf, DNS_BUF_SIZE); i++) {}
+  expirePending();
+  drainWaitQueue();
 }
 
 // ---- TCP DNS (one query per connection) ----
@@ -628,30 +923,46 @@ static uint8_t tcpBuf[DNS_BUF_SIZE];
 
 static int forwardUpstreamSync(uint8_t* pkt, int qlen) {
   uint16_t origID = (pkt[0] << 8) | pkt[1];
-  pkt[0] = 0xFF; pkt[1] = 0xFE;  // use fixed ID to avoid collision with UDP slots 0-31
+  uint16_t upID = (uint16_t)esp_random();
+  pkt[0] = upID >> 8; pkt[1] = upID & 0xFF;  // own socket, so no clash with UDP slots
   tcpUpstream.beginPacket(UPSTREAM, 53);
   tcpUpstream.write(pkt, qlen);
   tcpUpstream.endPacket();
-  pkt[0] = (origID >> 8) & 0xFF; pkt[1] = origID & 0xFF;  // restore for blocked path
+  static uint8_t qcopy[DNS_BUF_SIZE];
+  memcpy(qcopy, pkt, qlen);
+  int tries = 1;
   uint32_t t0 = millis();
   while (millis() - t0 < UPSTREAM_TIMEOUT_MS) {
     int sz = tcpUpstream.parsePacket();
     if (sz > 0) {
+      IPAddress from = tcpUpstream.remoteIP();
       int n = tcpUpstream.read(pkt, DNS_BUF_SIZE);
-      if (n >= 2) {
+      if (n >= 12 && (from == UPSTREAM || from == UPSTREAM2) &&
+          ((pkt[0] << 8) | pkt[1]) == upID) {
+        dAnswered[from == UPSTREAM ? 0 : 1]++;
         int m = sinkholeCnameReply(pkt, n);
         if (m != n) { totalBlocked++; if (totalAllowed) totalAllowed--; n = m; }
         pkt[0] = (origID >> 8) & 0xFF; pkt[1] = origID & 0xFF;
         return n;
       }
-      return 0;
+      continue;  // stray or late packet: keep waiting for ours
     }
-    // Keep UDP DNS alive while waiting: drain one UDP query/reply per
-    // iteration instead of stalling the whole server for up to 2 s.
-    handleDns();
-    pollUpstream(dnsBuf, DNS_BUF_SIZE);
+    uint32_t age = millis() - t0;
+    if ((tries == 1 && age >= UPSTREAM_RETRY_MS) || (tries == 2 && age >= UPSTREAM_RETRY2_MS)) {
+      dRetried++;
+      for (int k = (tries == 1 ? 1 : 0); k < 2; k++) {
+        tcpUpstream.beginPacket(k ? UPSTREAM2 : UPSTREAM, 53);
+        tcpUpstream.write(qcopy, qlen);
+        tcpUpstream.endPacket();
+      }
+      tries++;
+    }
+    // Keep UDP DNS alive while waiting instead of stalling the whole server.
+    dnsPump();
     delay(1);
   }
+  dTimeouts++;
+  pkt[0] = (origID >> 8) & 0xFF; pkt[1] = origID & 0xFF;
   return 0;
 }
 
@@ -678,8 +989,7 @@ static bool handleTcpDns() {
     } else {
       if (millis() - t0 > UPSTREAM_TIMEOUT_MS) break;
       // Don't stall UDP DNS while waiting for slow TCP sender.
-      handleDns();
-      pollUpstream(dnsBuf, DNS_BUF_SIZE);
+      dnsPump();
       delay(1);
     }
   }
@@ -689,15 +999,17 @@ static bool handleTcpDns() {
   size_t dl = parseQuery(tcpBuf, total, domain, &qtype, &qend);
   Dev* c = getClient((uint32_t)tcpDnsClient.remoteIP());
   bool ban = c && c->banned;
-  bool blocked = ban || (dl && numHashes && isBlocked(domain, dl));
+  bool blocked = ban || (dl && isBlocked(domain, dl));
 
   int rlen;
   if (blocked) {
     rlen = buildBlocked(tcpBuf, qend, qtype);
     totalBlocked++; if (c) c->blocked++;
+    if (dl) noteBlocked(domain, (uint32_t)tcpDnsClient.remoteIP());
   } else {
     rlen = forwardUpstreamSync(tcpBuf, total);
     totalAllowed++; if (c) c->allowed++;
+    if (rlen == 0 && dl) noteFailed(domain, (uint32_t)tcpDnsClient.remoteIP());
   }
 
   if (rlen > 0) {
@@ -1000,6 +1312,9 @@ static void handleStats() {
              ",\"wifi\":\"" + jesc(WiFi.SSID()) + "\"" +
              ",\"token\":\"" + jesc(authToken) + "\"" +
              ",\"upurl\":\"" + jesc(updateUrl) + "\",\"upiv\":" + updateIntervalH +
+             ",\"upauto\":" + (autoUpdate ? "true" : "false") + ",\"uphour\":" + updateHour +
+             ",\"fwauto\":" + (fwAutoUpdate ? "true" : "false") +
+             ",\"fwstat\":\"" + jesc(fwStatus) + "\",\"fwavail\":\"" + jesc(fwAvailable) + "\"" +
              ",\"upstat\":\"" + jesc(updateStatus) + "\"" +
              ",\"txpower\":\"" + txPowerSetting + "\"" +
              ",\"blsig\":\"" + (blSigned ? "signed" : "unverified") + "\"" +
@@ -1020,6 +1335,75 @@ static void handleStats() {
   for (int i = 0; i < numCustom; i++) { j += (i ? "," : ""); j += "\"" + jesc(customDom[i]) + "\""; }
   j += "]}";
   web.send(200, "application/json", j);
+}
+
+static String fmtWhen(uint32_t up, time_t at) {
+  char b[24];
+  if (at) {
+    struct tm t; localtime_r(&at, &t);
+    strftime(b, sizeof(b), "%d %b %H:%M:%S", &t);
+  } else {
+    snprintf(b, sizeof(b), "%luh%02lum%02lus up", (unsigned long)(up / 3600),
+             (unsigned long)(up % 3600 / 60), (unsigned long)(up % 60));
+  }
+  return String(b);
+}
+static String diagNamesJson(DiagName* ring, int next, int count) {
+  String j = "[";
+  for (int k = 0; k < count; k++) {
+    int i = (next - 1 - k + DIAG_NAMES) % DIAG_NAMES;  // newest first
+    IPAddress ip(ring[i].ip);
+    j += (k ? "," : "");
+    j += "{\"t\":\"" + fmtWhen(ring[i].up, ring[i].at) + "\",\"d\":\"" + jesc(ring[i].name) +
+         "\",\"ip\":\"" + (ring[i].ip ? ip.toString() : String("cname")) + "\"}";
+  }
+  return j + "]";
+}
+static void handleHealth() {
+  if (!checkAuth()) { requireAuth(); return; }
+  uint32_t nowS = millis() / 1000;
+  String nowStr = timeValid() ? fmtWhen(nowS, time(nullptr)) : String("clock not set");
+  String j = "{\"now\":\"" + nowStr + "\",\"upS\":" + nowS +
+             ",\"reset\":\"" + jesc(dResetReason) + "\"" +
+             ",\"rssi\":" + WiFi.RSSI() +
+             ",\"wifiDrops\":" + dWifiDrops +
+             ",\"wifiReason\":\"" + (dWifiDrops ? String(wifiReasonStr(dWifiLastReason)) + " (" + dWifiLastReason + ")" : String("")) + "\"" +
+             ",\"queries\":" + (totalAllowed + totalBlocked) +
+             ",\"answered\":[" + dAnswered[0] + "," + dAnswered[1] + "]" +
+             ",\"retried\":" + dRetried + ",\"timeouts\":" + dTimeouts +
+             ",\"droppedFull\":" + dDroppedFull + ",\"queued\":" + dQueued + ",\"waitPeak\":" + dWaitPeak + ",\"waiting\":" + waitCount + ",\"late\":" + dLate +
+             ",\"rttAvg\":" + (dRttCount ? dRttSumMs / dRttCount : 0) + ",\"rttMax\":" + dRttMaxMs +
+             ",\"pending\":" + pendingCount + ",\"pendingPeak\":" + dPendingPeak + ",\"pendingMax\":" + MAX_PENDING +
+             ",\"stalls\":" + dStalls + ",\"stallMax\":" + dStallMaxMs +
+             ",\"stallWhat\":\"" + jesc(dStallMaxWhat) + "\",\"stallAt\":\"" +
+             (dStallMaxMs ? fmtWhen(dStallMaxUp, timeValid() ? time(nullptr) - (nowS - dStallMaxUp) : 0) : String("")) + "\"" +
+             ",\"heap\":" + ESP.getFreeHeap() + ",\"heapMin\":" + ESP.getMinFreeHeap() +
+             ",\"temp\":" + String(temperatureRead(), 1) +
+             ",\"lastUpdate\":\"" + jesc(dLastUpdate) + "\"" +
+             ",\"events\":[";
+  for (int k = 0; k < diagEvCount; k++) {
+    int i = (diagEvNext - 1 - k + DIAG_EVENTS) % DIAG_EVENTS;
+    j += (k ? "," : "");
+    j += "{\"t\":\"" + fmtWhen(diagEv[i].up, diagEv[i].at) + "\",\"m\":\"" + jesc(diagEv[i].msg) + "\"}";
+  }
+  j += "],\"failed\":" + diagNamesJson(diagFailed, diagFailedNext, diagFailedCount);
+  j += ",\"blockedRecent\":" + diagNamesJson(diagBlocked, diagBlockedNext, diagBlockedCount) + "}";
+  web.send(200, "application/json", j);
+}
+static void handleHealthReset() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  dDroppedFull = dTimeouts = dRetried = dLate = dQueued = 0;
+  dWaitPeak = waitCount;
+  dAnswered[0] = dAnswered[1] = 0;
+  dRttSumMs = dRttCount = dRttMaxMs = 0;
+  dStalls = dStallMaxMs = 0; dStallMaxWhat = "";
+  dPendingPeak = pendingCount;
+  dWifiDrops = 0;
+  diagEvCount = diagEvNext = 0;
+  diagFailedCount = diagFailedNext = diagBlockedCount = diagBlockedNext = 0;
+  diagLog("Health counters cleared");
+  web.send(200, "text/plain", "ok");
 }
 
 static void handleBan() {
@@ -1232,6 +1616,31 @@ static bool parseDerSig(const uint8_t* sig, size_t slen, mbedtls_mpi* r, mbedtls
   return true;
 }
 
+// ECDSA P-256 check of a SHA-256 digest against a DER signature.
+static bool ecdsaVerifyHash(const uint8_t hash[32], const uint8_t* sig, size_t slen,
+                            const uint8_t* pub, size_t publen) {
+  mbedtls_ecp_group grp;
+  mbedtls_ecp_point Q;
+  mbedtls_mpi r, s;
+  mbedtls_ecp_group_init(&grp);
+  mbedtls_ecp_point_init(&Q);
+  mbedtls_mpi_init(&r);
+  mbedtls_mpi_init(&s);
+  bool ok = false;
+  if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
+      mbedtls_ecp_point_read_binary(&grp, &Q, pub, publen) == 0 &&
+      mbedtls_ecp_check_pubkey(&grp, &Q) == 0 &&
+      parseDerSig(sig, slen, &r, &s) &&
+      mbedtls_ecdsa_verify(&grp, hash, 32, &Q, &r, &s) == 0) {
+    ok = true;
+  }
+  mbedtls_ecp_group_free(&grp);
+  mbedtls_ecp_point_free(&Q);
+  mbedtls_mpi_free(&r);
+  mbedtls_mpi_free(&s);
+  return ok;
+}
+
 static bool verifyBlocklistSig(const char* binPath, const char* sigPath) {
   File sf = LittleFS.open(sigPath, "r");
   if (!sf) return false;
@@ -1243,26 +1652,7 @@ static bool verifyBlocklistSig(const char* binPath, const char* sigPath) {
   if (n != slen) return false;
   uint8_t hash[32];
   if (!sha256File(binPath, hash)) return false;
-  mbedtls_ecp_group grp;
-  mbedtls_ecp_point Q;
-  mbedtls_mpi r, s;
-  mbedtls_ecp_group_init(&grp);
-  mbedtls_ecp_point_init(&Q);
-  mbedtls_mpi_init(&r);
-  mbedtls_mpi_init(&s);
-  bool ok = false;
-  if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-      mbedtls_ecp_point_read_binary(&grp, &Q, BL_PUBKEY, sizeof(BL_PUBKEY)) == 0 &&
-      mbedtls_ecp_check_pubkey(&grp, &Q) == 0 &&
-      parseDerSig(sig, slen, &r, &s) &&
-      mbedtls_ecdsa_verify(&grp, hash, sizeof(hash), &Q, &r, &s) == 0) {
-    ok = true;
-  }
-  mbedtls_ecp_group_free(&grp);
-  mbedtls_ecp_point_free(&Q);
-  mbedtls_mpi_free(&r);
-  mbedtls_mpi_free(&s);
-  return ok;
+  return ecdsaVerifyHash(hash, sig, slen, BL_PUBKEY, sizeof(BL_PUBKEY));
 }
 
 static void reopenBlocklist() {
@@ -1275,13 +1665,31 @@ static void reopenBlocklist() {
                      (unsigned long)numHashes, (unsigned long)bloomBits, (unsigned)bloomK,
                      (double)(bloomFprTheory * 100.0f), blSigned ? "signed" : "unverified");
 }
-static void beginBlocklistSwap() {
+static bool swapInPlace = false;  // old list was removed to make room
+static void beginBlocklistSwap(size_t incoming = 0) {
   // Keep serving the live blocklist while the replacement downloads/uploads.
   // Only the staging files "/blocklist.new" (+ optional ".new.sig") are
   // touched here; the live files are replaced atomically in
   // commitNewBlocklist() after validation.
   LittleFS.remove("/blocklist.new");
   LittleFS.remove("/blocklist.new.sig");
+  swapInPlace = false;
+  // The OTA layout's filesystem holds one copy of a big list, not two. When
+  // the new list can't fit next to the old one, remove the old one first:
+  // blocking pauses for the download (custom domains still work), and a
+  // failed update is retried every minute until a list is back.
+  size_t live = blocklist ? blocklist.size() : 0;
+  size_t need = (incoming > live ? incoming : live) + 32768;
+  size_t freeB = LittleFS.totalBytes() - LittleFS.usedBytes();
+  if (live && freeB < need) {
+    blocklist.close();
+    loadBloomFromBlocklist(blocklist);  // closed file: clears bloom + counts
+    LittleFS.remove(BLOCKLIST_PATH);
+    LittleFS.remove(BLOCKLIST_SIG_PATH);
+    blSigned = false;
+    swapInPlace = true;
+    diagLog("Old blocklist removed to make room; blocking paused until the new one is in");
+  }
 }
 static bool commitNewBlocklist() {
   File f = LittleFS.open("/blocklist.new", "r");
@@ -1354,8 +1762,10 @@ static bool commitNewBlocklist() {
     LittleFS.remove("/blocklist.new");
     LittleFS.remove("/blocklist.new.sig");
     // Live blocklist was never touched — keep serving it. Reopen only if
-    // somehow left closed (e.g. first boot with no live file).
+    // somehow left closed (e.g. first boot with no live file, or the old
+    // list was removed to make room: then auto-update retries every minute).
     if (!blocklist) reopenBlocklist();
+    if (swapInPlace) diagLog("New blocklist rejected (%s); no list until a retry works", swapStatus.c_str());
   }
   return ok;
 }
@@ -1458,6 +1868,10 @@ static void loadUpdateCfg() {
   updateUrl = f.readStringUntil('\n'); updateUrl.trim();
   String iv = f.readStringUntil('\n'); iv.trim();
   if (iv.length()) updateIntervalH = iv.toInt();
+  String au = f.readStringUntil('\n'); au.trim();
+  if (au.length()) autoUpdate = au != "0";
+  String hr = f.readStringUntil('\n'); hr.trim();
+  if (hr.length()) updateHour = constrain(hr.toInt(), 0, 23);
   f.close();
   if (!updateUrl.length()) updateUrl = DEFAULT_UPDATE_URL;
   normalizeUpdateUrl(updateUrl);
@@ -1466,7 +1880,8 @@ static void loadUpdateCfg() {
 static void saveUpdateCfg() {
   File f = LittleFS.open("/update.cfg", "w");
   if (!f) return;
-  f.println(updateUrl); f.println(updateIntervalH); f.close();
+  f.println(updateUrl); f.println(updateIntervalH);
+  f.println(autoUpdate ? 1 : 0); f.println(updateHour); f.close();
 }
 static String httpErrStr(int code) {
   if (code > 0) return String(code);
@@ -1529,7 +1944,39 @@ static String resolveRedirect(const String& base, String loc) {
 static String fwUserAgent() {
   return String("C3AdBlock/") + FIRMWARE_VERSION + " ESP32HTTPClient";
 }
+// Writes the download to flash and keeps answering DNS between chunks, so
+// the daily blocklist update no longer takes the whole network down for the
+// 10-30 s the download needs.
+class DnsPumpingFile : public Stream {
+ public:
+  explicit DnsPumpingFile(File& f) : f_(f) {}
+  size_t write(uint8_t b) override { size_t n = f_.write(b); tick(); return n; }
+  size_t write(const uint8_t* buf, size_t len) override { size_t n = f_.write(buf, len); tick(); return n; }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override { f_.flush(); }
+ private:
+  void tick() { dnsPump(); }
+  File& f_;
+};
+
+static bool fetchBlocklistImpl(String url);
 static bool fetchBlocklist(String url) {
+  const char* prevTask = curTask;
+  setTask("blocklist update");
+  uint32_t t0 = millis();
+  pinOwnDns();
+  bool ok = fetchBlocklistImpl(url);
+  serviceTick();
+  float secs = (millis() - t0) / 1000.0;
+  dLastUpdate = (ok ? "ok in " : "failed after ") + String(secs, 1) + " s: " + updateStatus;
+  if (dLastUpdate.length() > 120) dLastUpdate = dLastUpdate.substring(0, 120);
+  diagLog("Blocklist update %s (%.0f s)", ok ? "ok" : "failed", secs);
+  setTask(prevTask);
+  return ok;
+}
+static bool fetchBlocklistImpl(String url) {
   url.trim();
   if (!url.length()) url = DEFAULT_UPDATE_URL;
   normalizeUpdateUrl(url);
@@ -1647,10 +2094,11 @@ static bool fetchBlocklist(String url) {
       return false;
     }
 
-    beginBlocklistSwap();
+    beginBlocklistSwap(http.getSize() > 0 ? (size_t)http.getSize() : 0);
     File f = LittleFS.open("/blocklist.new", "w");
     if (!f) { http.end(); updateStatus = "fs open failed"; return false; }
-    int written = http.writeToStream(&f);
+    DnsPumpingFile pf(f);
+    int written = http.writeToStream(&pf);
     f.close();
     // Best-effort companion signature. The .sig lives next to the ORIGINAL
     // URL (e.g. .../releases/latest/download/blocklist.bin.sig, which itself
@@ -1770,6 +2218,263 @@ static void handleFwUpload() {
   }
 }
 
+// ---- firmware updates over Wi-Fi (OTA layout only) ----
+// CI publishes firmware.json + firmware.bin + firmware.bin.sig on the
+// "firmware" release. Each night (same window as the blocklist) the board
+// reads firmware.json; if the version is newer it downloads the firmware
+// into the idle slot, checks the ECDSA signature (FW_PUBKEY), switches to it
+// and restarts. The new firmware is on trial until it has Wi-Fi and has
+// answered lookups for 2 minutes; if it can't (no Wi-Fi, keeps crashing),
+// the board switches back to the previous firmware and skips that version.
+static const char* FW_REL = "https://github.com/Lakkanna/9M2PJU-ESP32-C3-AdBlocker/releases/download/firmware/";
+bool fwAutoUpdate = true;
+String fwStatus = "not checked yet", fwAvailable = "";
+static uint32_t lastFwCheckMs = 0;
+static bool fwTrial = false;
+static uint32_t fwTrialStartMs = 0;
+
+static void loadFwCfg() {
+  File f = LittleFS.open("/fwupd.cfg", "r");
+  if (!f) return;
+  String v = f.readStringUntil('\n'); v.trim();
+  fwAutoUpdate = v != "0";
+  f.close();
+}
+static void saveFwCfg() {
+  File f = LittleFS.open("/fwupd.cfg", "w");
+  if (!f) return;
+  f.println(fwAutoUpdate ? "1" : "0");
+  f.close();
+}
+// "1.3.10" > "1.3.9"
+static int cmpVersion(const String& a, const String& b) {
+  int ia = 0, ib = 0;
+  for (int part = 0; part < 4; part++) {
+    long va = 0, vb = 0;
+    while (ia < (int)a.length() && isdigit(a[ia])) va = va * 10 + (a[ia++] - '0');
+    while (ib < (int)b.length() && isdigit(b[ib])) vb = vb * 10 + (b[ib++] - '0');
+    if (va != vb) return va < vb ? -1 : 1;
+    if (ia < (int)a.length()) ia++;
+    if (ib < (int)b.length()) ib++;
+  }
+  return 0;
+}
+static String jsonField(const String& j, const char* key) {
+  String k = String("\"") + key + "\"";
+  int i = j.indexOf(k);
+  if (i < 0) return "";
+  i = j.indexOf(':', i + k.length());
+  if (i < 0) return "";
+  i++;
+  while (i < (int)j.length() && (j[i] == ' ' || j[i] == '"')) i++;
+  int e = i;
+  while (e < (int)j.length() && j[e] != '"' && j[e] != ',' && j[e] != '}' && j[e] != '\n') e++;
+  return j.substring(i, e);
+}
+
+#ifndef SINGLE_APP
+// GET following GitHub's redirects. On 200 the connection is left open.
+static int fwGet(HTTPClient& http, WiFiClientSecure& cs, String url) {
+  static const char* hk[] = {"Location"};
+  for (int hop = 0; hop < 6; hop++) {
+    cs.stop();
+    cs.setInsecure();  // the ECDSA signature is the real check
+    cs.setHandshakeTimeout(30);
+    http.setTimeout(30000);
+    http.setConnectTimeout(15000);
+    http.setReuse(false);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http.collectHeaders(hk, 1);
+    http.setUserAgent(fwUserAgent());
+    if (!http.begin(cs, url)) return -100;
+    int code = http.GET();
+    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+      String loc = http.header("Location");
+      http.end();
+      if (!loc.length()) return code;
+      url = resolveRedirect(url, loc);
+      continue;
+    }
+    if (code != 200) http.end();
+    return code;
+  }
+  return -101;
+}
+static bool fwGetSmall(const String& url, String& out, uint8_t* bin = nullptr, size_t* binLen = nullptr, size_t maxLen = 1024) {
+  WiFiClientSecure cs; HTTPClient http;
+  int code = fwGet(http, cs, url);
+  if (code != 200) { fwStatus = "download failed: HTTP " + httpErrStr(code); return false; }
+  WiFiClient* st = http.getStreamPtr();
+  size_t got = 0;
+  uint32_t t0 = millis();
+  uint8_t tmp[256];
+  while (http.connected() && millis() - t0 < 15000 && got < maxLen) {
+    int av = st->available();
+    if (av <= 0) { if (http.getSize() > 0 && (int)got >= http.getSize()) break; delay(2); dnsPump(); continue; }
+    int n = st->readBytes(tmp, min((size_t)av, min(sizeof(tmp), maxLen - got)));
+    if (n <= 0) break;
+    if (bin) memcpy(bin + got, tmp, n);
+    else for (int i = 0; i < n; i++) out += (char)tmp[i];
+    got += n;
+  }
+  http.end();
+  if (binLen) *binLen = got;
+  return got > 0;
+}
+
+static void fwRollback(const char* why) {
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  String ver = FIRMWARE_VERSION;
+  File f = LittleFS.open("/fwbad.cfg", "w");
+  if (f) { f.println(ver); f.close(); }
+  LittleFS.remove("/fwtrial.cfg");
+  LOG("[fw] rolling back (%s)\n", why);
+  if (next) esp_ota_set_boot_partition(next);
+  delay(200);
+  ESP.restart();
+}
+
+// Called early in setup(): count boots of a firmware that is still on trial.
+static void fwTrialBoot() {
+  File f = LittleFS.open("/fwtrial.cfg", "r");
+  if (!f) return;
+  String from = f.readStringUntil('\n'); from.trim();
+  int boots = f.readStringUntil('\n').toInt();
+  f.close();
+  boots++;
+  if (boots > 3) fwRollback("restarted 3 times on new firmware");
+  f = LittleFS.open("/fwtrial.cfg", "w");
+  if (f) { f.println(from); f.println(boots); f.close(); }
+  fwTrial = true;
+  fwTrialStartMs = millis();
+  diagLog("New firmware v%s on trial (boot %d), came from v%s", FIRMWARE_VERSION, boots, from.c_str());
+}
+static void fwTrialTick() {
+  if (!fwTrial) return;
+  uint32_t age = millis() - fwTrialStartMs;
+  if (WiFi.status() == WL_CONNECTED && age > 120000UL && (dAnswered[0] + dAnswered[1]) > 0) {
+    LittleFS.remove("/fwtrial.cfg");
+    fwTrial = false;
+    diagLog("Firmware v%s confirmed working", FIRMWARE_VERSION);
+  } else if (age > 600000UL && WiFi.status() != WL_CONNECTED) {
+    fwRollback("no Wi-Fi for 10 minutes on new firmware");
+  }
+}
+
+// Returns true only when a new firmware was installed (the caller restarts).
+static bool fwCheckAndInstall(bool force) {
+  if (WiFi.status() != WL_CONNECTED) { fwStatus = "no Wi-Fi"; return false; }
+  const char* prevTask = curTask;
+  setTask("firmware check");
+  pinOwnDns();
+  bool installed = false;
+  String info;
+  do {
+    if (!fwGetSmall(String(FW_REL) + "firmware.json", info)) break;
+    String ver = jsonField(info, "version");
+    long size = jsonField(info, "size").toInt();
+    if (!ver.length() || size <= 0) { fwStatus = "bad firmware.json"; break; }
+    fwAvailable = ver;
+    if (cmpVersion(ver, FIRMWARE_VERSION) <= 0) { fwStatus = "up to date (v" + String(FIRMWARE_VERSION) + ")"; break; }
+    File bf = LittleFS.open("/fwbad.cfg", "r");
+    String bad = bf ? bf.readStringUntil('\n') : String(""); if (bf) bf.close(); bad.trim();
+    if (!force && bad == ver) { fwStatus = "v" + ver + " skipped (it failed before)"; break; }
+    const esp_partition_t* slot = esp_ota_get_next_update_partition(nullptr);
+    if (!slot || (size_t)size > slot->size) { fwStatus = "v" + ver + " too big for this layout"; break; }
+
+    // Signature first: it's tiny, and without a good one we stop here.
+    uint8_t sig[MAX_SIG_SIZE]; size_t slen = 0; String dummy;
+    if (!fwGetSmall(String(FW_REL) + "firmware.bin.sig", dummy, sig, &slen, MAX_SIG_SIZE)) break;
+
+    WiFiClientSecure cs; HTTPClient http;
+    int code = fwGet(http, cs, String(FW_REL) + "firmware.bin");
+    if (code != 200) { fwStatus = "firmware download failed: HTTP " + httpErrStr(code); break; }
+    if (http.getSize() != size) { http.end(); fwStatus = "size mismatch (release still uploading?)"; break; }
+    if (!Update.begin(size)) { http.end(); fwStatus = "can't start update (error " + String(Update.getError()) + ")"; break; }
+    diagLog("Downloading firmware v%s (%ld KB)", ver.c_str(), size / 1024);
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+#if MBEDTLS_VERSION_NUMBER >= 0x03000000
+    mbedtls_sha256_starts(&ctx, 0);
+#else
+    mbedtls_sha256_starts_ret(&ctx, 0);
+#endif
+    WiFiClient* st = http.getStreamPtr();
+    static uint8_t buf[2048];
+    long got = 0;
+    uint32_t last = millis();
+    bool wrErr = false;
+    while (got < size && http.connected()) {
+      int av = st->available();
+      if (av <= 0) {
+        if (millis() - last > 20000) break;
+        dnsPump();
+        delay(1);
+        continue;
+      }
+      int n = st->readBytes(buf, min((size_t)av, sizeof(buf)));
+      if (n <= 0) break;
+      if (Update.write(buf, n) != (size_t)n) { wrErr = true; break; }
+#if MBEDTLS_VERSION_NUMBER >= 0x03000000
+      mbedtls_sha256_update(&ctx, buf, n);
+#else
+      mbedtls_sha256_update_ret(&ctx, buf, n);
+#endif
+      got += n;
+      last = millis();
+      dnsPump();  // keep answering lookups during the download
+    }
+    http.end();
+    uint8_t hash[32];
+#if MBEDTLS_VERSION_NUMBER >= 0x03000000
+    mbedtls_sha256_finish(&ctx, hash);
+#else
+    mbedtls_sha256_finish_ret(&ctx, hash);
+#endif
+    mbedtls_sha256_free(&ctx);
+    if (wrErr || got != size) { Update.abort(); fwStatus = "download cut off at " + String(got / 1024) + " KB"; break; }
+    if (!ecdsaVerifyHash(hash, sig, slen, FW_PUBKEY, sizeof(FW_PUBKEY))) {
+      Update.abort();
+      fwStatus = "v" + ver + " REJECTED: bad signature";
+      diagLog("Firmware v%s rejected: bad signature", ver.c_str());
+      break;
+    }
+    if (!Update.end(true)) { fwStatus = "install failed (error " + String(Update.getError()) + ")"; break; }
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    File tf = LittleFS.open("/fwtrial.cfg", "w");
+    if (tf) { tf.println(FIRMWARE_VERSION); tf.println(0); tf.close(); (void)running; }
+    LittleFS.remove("/fwbad.cfg");
+    fwStatus = "installed v" + ver + ", restarting";
+    diagLog("Firmware v%s installed, restarting", ver.c_str());
+    installed = true;
+  } while (false);
+  if (!installed) diagLog("Firmware check: %s", fwStatus.c_str());
+  serviceTick();
+  setTask(prevTask);
+  return installed;
+}
+#else
+static void fwTrialBoot() {}
+static void fwTrialTick() {}
+static bool fwCheckAndInstall(bool) { fwStatus = "this board needs a USB flash for firmware updates"; return false; }
+#endif
+
+static void handleFwCheck() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  bool ok = fwCheckAndInstall(true);
+  web.send(200, "text/plain", fwStatus);
+  if (ok) { delay(500); ESP.restart(); }
+}
+static void handleFwAuto() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  fwAutoUpdate = !fwAutoUpdate;
+  saveFwCfg();
+  diagLog("Firmware auto-update %s", fwAutoUpdate ? "on" : "off");
+  web.send(200, "text/plain", fwAutoUpdate ? "Firmware auto-update ON" : "Firmware auto-update OFF");
+}
+
 // ---- WiFi config (WiFiManager captive portal) ----
 static bool loadWifiCfg(String& ssid, String& pass) {
   File f = LittleFS.open("/wifi.cfg", "r");
@@ -1798,12 +2503,12 @@ static bool connectWiFi() {
   if (!trySsid) return false;
 
   WiFi.mode(WIFI_STA);
-  // MIN_MODEM (modem sleep) is the biggest idle-thermal win: the radio naps
-  // between beacons instead of staying fully powered (WIFI_PS_NONE). Cost is
-  // ~50-100 ms extra latency on the first packet after idle, which DNS
-  // tolerates (2 s client timeout). TX power only affects TX bursts (<5%
-  // duty), so it alone moves idle temp by 1-3 C.
-  WiFi.setSleep(WIFI_PS_MIN_MODEM);
+  // Radio always on (no modem sleep). With MIN_MODEM the radio napped
+  // between router beacons, so every lookup waited for the next beacon and
+  // the router had to hold packets for us; a burst of lookups (YouTube,
+  // Google pages fire dozens at once) could overflow that and be lost.
+  // Costs a few degrees of idle temperature, which the C3 handles fine.
+  WiFi.setSleep(WIFI_PS_NONE);
   WiFi.begin(trySsid, tryPass);
   applyTxPower(txPowerSetting);
   LOG("WiFi: connecting to %s", trySsid);
@@ -1813,6 +2518,7 @@ static bool connectWiFi() {
   }
   if (WiFi.status() == WL_CONNECTED) {
     applyTxPower(txPowerSetting);
+    pinOwnDns();
     LOGN("\nWiFi up: " + WiFi.localIP().toString());
     return true;
   }
@@ -1955,6 +2661,10 @@ void setup() {
   LOGN("\n[c3-adblock] booting");
 
   if (!LittleFS.begin(true)) LOGN("LittleFS FAILED");
+  diagBoot();
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  loadFwCfg();
+  fwTrialBoot();  // may switch back to the previous firmware and restart
 
   loadAuth();
   loadCustom();
@@ -1980,10 +2690,18 @@ void setup() {
       }
     }
     if (WiFi.status() != WL_CONNECTED) {
+#ifndef SINGLE_APP
+      if (fwTrial) fwRollback("no Wi-Fi on new firmware");
+#endif
       runCaptivePortal();  // blocks forever (reboots on save or when WiFi returns)
       return;
     }
   }
+
+  // Wall-clock time for the Health log and the night-time update window.
+  // India Standard Time; the board works the same without it.
+  configTzTime("IST-5:30", "pool.ntp.org", "time.google.com");
+  diagLog("Wi-Fi up: %s, signal %d dBm", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
 
   if (MDNS.begin("c3adblock")) {
     MDNS.addService("http", "tcp", 80);
@@ -1997,6 +2715,10 @@ void setup() {
   web.collectHeaders(COLLECTED_HEADERS, sizeof(COLLECTED_HEADERS) / sizeof(char*));
   web.on("/", handleRoot);
   web.on("/stats.json", handleStats);
+  web.on("/health.json", handleHealth);
+  web.on("/healthreset", handleHealthReset);
+  web.on("/fwcheck", handleFwCheck);
+  web.on("/fwauto", handleFwAuto);
   web.on("/ban", handleBan);
   web.on("/addblock", handleAddBlock);
   web.on("/unblock", handleUnblock);
@@ -2013,6 +2735,10 @@ void setup() {
     if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
     if (web.hasArg("u")) { updateUrl = web.arg("u"); normalizeUpdateUrl(updateUrl); }
     if (web.hasArg("h")) { updateIntervalH = web.arg("h").toInt(); if (updateIntervalH < 1) updateIntervalH = 1; }
+    if (web.hasArg("a")) autoUpdate = web.arg("a") != "0";
+    if (web.hasArg("hr")) updateHour = constrain(web.arg("hr").toInt(), 0, 23);
+    diagLog("Auto-update %s, every %lu h, from %02d:00", autoUpdate ? "on" : "off",
+            (unsigned long)updateIntervalH, updateHour);
     saveUpdateCfg();
     web.send(200, "text/plain", "ok");
   });
@@ -2039,6 +2765,9 @@ void setup() {
 #ifdef SINGLE_APP
   LOGN("single-app build: network firmware OTA disabled (flash over USB)");
 #else
+  // Network flashing (espota) needs the dashboard password, so nobody else
+  // on the Wi-Fi can push firmware to the board.
+  ArduinoOTA.setPassword(authPassword.c_str());
   ArduinoOTA.begin();
 #endif
 
@@ -2049,19 +2778,65 @@ void setup() {
   }
 
   LOGN("DNS :53 (UDP+TCP) + dashboard :80 + OTA up");
+  setTask("running");
+  lastServiceMs = millis();
+}
+
+static bool inNightWindow() {
+  if (!timeValid()) return true;
+  time_t t = time(nullptr);
+  struct tm lt; localtime_r(&t, &lt);
+  return (lt.tm_hour - updateHour + 24) % 24 < 3;
+}
+static bool inUpdateWindow() {
+  if (numHashes == 0 || updateIntervalH < 24 || !timeValid()) return true;
+  time_t t = time(nullptr);
+  struct tm lt; localtime_r(&t, &lt);
+  int h = (lt.tm_hour - updateHour + 24) % 24;
+  return h < 3;
 }
 
 void loop() {
 #ifndef SINGLE_APP
   ArduinoOTA.handle();
 #endif
+  setTask("dashboard");
   web.handleClient();
+  serviceTick();
+  setTask("running");
   bool busy = false;
-  if (handleDns()) busy = true;
-  if (pollUpstream(dnsBuf, DNS_BUF_SIZE)) busy = true;
-  expirePending();
+  int pendBefore = pendingCount;
+  uint32_t qBefore = totalAllowed + totalBlocked;
+  dnsPump();
+  if (pendingCount != pendBefore || totalAllowed + totalBlocked != qBefore) busy = true;
+  setTask("TCP DNS");
   if (handleTcpDns()) busy = true;
+  setTask("running");
   if (dhcpEnabled && handleDhcp()) busy = true;
+
+  static uint32_t lastSecMs = 0;
+  if (millis() - lastSecMs >= 1000) {
+    lastSecMs = millis();
+    rtcUptimeS = millis() / 1000;
+    fwTrialTick();
+    static uint32_t lastDnsPinMs = 0;
+    if (WiFi.status() == WL_CONNECTED && millis() - lastDnsPinMs >= 60000UL) {
+      lastDnsPinMs = millis();
+      pinOwnDns();  // a DHCP renewal can put the router's DNS back
+    }
+  }
+
+  // Wi-Fi drops are counted in the event callback; log them here.
+  if (dWifiDropFlag) {
+    dWifiDropFlag = false;
+    if (!dWifiDownSinceMs) dWifiDownSinceMs = millis();
+    diagLog("Wi-Fi lost: %s (reason %u), signal was %d dBm", wifiReasonStr(dWifiLastReason),
+            (unsigned)dWifiLastReason, (int)WiFi.RSSI());
+  }
+  if (dWifiDownSinceMs && WiFi.status() == WL_CONNECTED) {
+    diagLog("Wi-Fi back after %lu s", (unsigned long)((millis() - dWifiDownSinceMs) / 1000));
+    dWifiDownSinceMs = 0;
+  }
 
   // Reconnect WiFi if the AP/router rebooted (connectWiFi() only ran at boot).
   // Throttled so a down network doesn't busy-loop; DNS is broken while
@@ -2072,7 +2847,10 @@ void loop() {
     if (nowW - lastRetryMs >= 10000UL) {
       lastRetryMs = nowW;
       busy = true;
+      setTask("Wi-Fi reconnect");
       if (connectWiFi() && dhcpEnabled) initDhcpPool();  // IP may have changed
+      serviceTick();
+      setTask("running");
     }
   }
 
@@ -2083,18 +2861,32 @@ void loop() {
   // NOTE: the fetch itself still blocks DNS for several seconds while the
   // HTTPS download runs — gating only defers the start. Schedule off-peak.
   // An empty blocklist retries every 60 s so a fresh device self-heals.
-  if (updateUrl.length()) {
+  if (autoUpdate && updateUrl.length()) {
     uint32_t now = millis();
     uint32_t intervalMs = (numHashes == 0) ? 60000UL : updateIntervalH * 3600000UL;
     if (lastCheckMs == 0) {
       // Boot: fetch soon when empty, otherwise wait a full interval.
       lastCheckMs = (numHashes == 0) ? (now - intervalMs) : now;
     } else if ((now - lastCheckMs) >= intervalMs &&
-               (now - lastDnsActivityMs) >= REMOTE_FETCH_IDLE_MS) {
+               (now - lastDnsActivityMs) >= REMOTE_FETCH_IDLE_MS &&
+               inUpdateWindow()) {
       lastCheckMs = now;
       fetchBlocklist(updateUrl);
     }
   }
+
+#ifndef SINGLE_APP
+  // Nightly firmware check (after the blocklist, same window). Without a
+  // clock: 15 min after boot, then every 20 h.
+  if (fwAutoUpdate && !fwTrial && WiFi.status() == WL_CONNECTED) {
+    uint32_t now = millis();
+    bool due = lastFwCheckMs == 0 ? now > 900000UL : (now - lastFwCheckMs) >= 20UL * 3600000UL;
+    if (due && inNightWindow() && (now - lastDnsActivityMs) >= REMOTE_FETCH_IDLE_MS) {
+      lastFwCheckMs = now;
+      if (fwCheckAndInstall(false)) { delay(500); ESP.restart(); }
+    }
+  }
+#endif
 
   // Yield CPU to FreeRTOS idle task when there is no active traffic.
   // This allows the RISC-V core to enter the low-power WFI sleep state.
