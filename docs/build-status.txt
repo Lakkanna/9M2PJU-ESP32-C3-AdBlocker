@@ -1,6 +1,6 @@
-commit: 070da1b4aa7cd67ff72ad1cd00470379e873094a
+commit: 05b61af93874de24e89c46b8febf04ff3a6c536e
 result: success
-date:   Sun Nov 29 13:04:50 UTC 2026
+date:   Sun Nov 29 13:30:40 UTC 2026
 ----- last 120 lines of build log -----
 |-- HTTPClient @ 2.0.0
 |-- LittleFS @ 2.0.0
@@ -61,9 +61,9 @@ Compiling .pio/build/c3-single/FrameworkArduino/FunctionalInterrupt.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/HWCDC.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/HardwareSerial.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/IPAddress.cpp.o
+Compiling .pio/build/c3-single/FrameworkArduino/IPv6Address.cpp.o
 Archiving .pio/build/c3-single/lib1ce/libWebServer.a
 Indexing .pio/build/c3-single/lib1ce/libWebServer.a
-Compiling .pio/build/c3-single/FrameworkArduino/IPv6Address.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/MD5Builder.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/Print.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/Stream.cpp.o
@@ -110,15 +110,15 @@ Retrieving maximum program size .pio/build/c3-single/firmware.elf
 Checking size .pio/build/c3-single/firmware.elf
 Advanced Memory Usage is available via "PlatformIO Home > Project Inspect"
 RAM:   [==        ]  23.7% (used 77588 bytes from 327680 bytes)
-Flash: [========  ]  84.1% (used 1102778 bytes from 1310720 bytes)
+Flash: [========  ]  84.2% (used 1103602 bytes from 1310720 bytes)
 Building .pio/build/c3-single/firmware.bin
 esptool.py v4.11.0
 Creating esp32c3 image...
 Merged 2 ELF sections
 Successfully created esp32c3 image.
-========================= [SUCCESS] Took 12.95 seconds =========================
+========================= [SUCCESS] Took 8.08 seconds =========================
 
 Environment    Status    Duration
 -------------  --------  ------------
-c3-single      SUCCESS   00:00:12.949
-========================= 1 succeeded in 00:00:12.949 =========================
+c3-single      SUCCESS   00:00:08.081
+========================= 1 succeeded in 00:00:08.081 =========================
