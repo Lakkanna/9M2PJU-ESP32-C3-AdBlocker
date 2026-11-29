@@ -33,6 +33,10 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.6**: logs the running version, build and channel at start-up
+  (serial and Health). Dashboard buttons show a spinner and all action
+  buttons are disabled while a request is waiting; the same request is never
+  sent twice at once. First version shipped through the testing channel.
 - **v1.4.5**: testing and stable firmware. Every merge to `main` publishes a
   signed **testing** build (`firmware-beta` release, flasher under
   `docs/beta/`) for boards set to Testing. The **Release to everyone**
