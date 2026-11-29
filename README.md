@@ -33,6 +33,11 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.2**: firmware/blocklist downloads release the 128 KB Bloom filter
+  during TLS (the board had ~28 KB free, a handshake needs ~45 KB) and reload
+  it after; firmware download retries each TLS hop 3 times; the resolver
+  asked first is chosen by measured speed (Quad9 vs Cloudflare, probe every
+  32nd lookup); `/health.json` and `/stats.json` are streamed in chunks.
 - **v1.4.1**: fixes ported from upstream v1.2.x/v1.3.0: clean Wi-Fi
   re-associate (TP-Link "CCMP replay" loops), DNS/mDNS sockets re-bound after
   a Wi-Fi outage, restart after 5 min offline, BOOT button forgets Wi-Fi

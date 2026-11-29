@@ -86,7 +86,7 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.1";
+static const char* FIRMWARE_VERSION = "1.4.2";
 static const String DASHBOARD_ETAG = String("c3adb-v") + FIRMWARE_VERSION;
 
 // ---- WiFi TX power & thermal configuration ----
@@ -720,7 +720,9 @@ struct Pending {
   uint16_t upID;        // random ID we used upstream (checked on reply)
   uint32_t sentMs;
   bool active;
-  uint8_t stage;         // 0 sent to UPSTREAM, 1 also UPSTREAM2, 2 both again
+  uint8_t stage;         // 0 sent to the first server, 1 also the other, 2 both again
+  uint8_t first;         // index into UPS[] asked first
+  bool probe;            // asked both servers at once
   uint16_t qlen;        // 0 if the query was too big to keep for a re-send
   uint8_t q[PENDING_QMAX];
   char name[48];        // for the Health panel when it fails
@@ -735,6 +737,25 @@ int pendingCount = 0;
 struct WaitNode { WaitNode* next; uint32_t clientIP; uint16_t clientPort; uint16_t qlen; uint8_t q[1]; };
 static WaitNode *waitFirst = nullptr, *waitLast = nullptr;
 static int waitCount = 0, dWaitPeak = 0;
+
+// Which resolver to ask first is picked by measured speed: some ISPs reach
+// Quad9 slowly (hundreds of ms), others Cloudflare. Smoothed answer times
+// are kept per server and the faster one goes first; every 32nd lookup
+// asks both at once so the other server's time stays current.
+static const IPAddress UPS[2] = { UPSTREAM, UPSTREAM2 };
+static const char* UPS_NAME[2] = { "Quad9", "Cloudflare" };
+static int upFirst = 0;
+static uint32_t upEwmaMs[2] = { 150, 150 };
+static uint32_t upSent = 0;
+static void upNote(int srv, uint32_t ms) {
+  upEwmaMs[srv] = (upEwmaMs[srv] * 7 + ms) / 8;
+  int other = 1 - upFirst;
+  if (upEwmaMs[other] * 10 < upEwmaMs[upFirst] * 7) {  // >30% faster: switch
+    upFirst = other;
+    diagLog("Asking %s first now (%lu ms vs %s %lu ms)", UPS_NAME[upFirst],
+            (unsigned long)upEwmaMs[upFirst], UPS_NAME[1 - upFirst], (unsigned long)upEwmaMs[1 - upFirst]);
+  }
+}
 
 static int findFreeSlot() {
   for (int i = 0; i < MAX_PENDING; i++) if (!pending[i].active) return i;
@@ -761,14 +782,14 @@ static void expirePending() {
     if (p.stage == 0 && p.qlen && age >= UPSTREAM_RETRY_MS) {
       p.stage = 1;
       dRetried++;
-      upstream.beginPacket(UPSTREAM2, 53);
+      upstream.beginPacket(UPS[1 - p.first], 53);
       upstream.write(p.q, p.qlen);
       upstream.endPacket();
     } else if (p.stage == 1 && age >= UPSTREAM_RETRY2_MS) {
       p.stage = 2;
       dRetried++;
       for (int k = 0; k < 2; k++) {
-        upstream.beginPacket(k ? UPSTREAM2 : UPSTREAM, 53);
+        upstream.beginPacket(UPS[k], 53);
         upstream.write(p.q, p.qlen);
         upstream.endPacket();
       }
@@ -801,6 +822,15 @@ static bool pollUpstream(uint8_t* buf, int bufSize) {
   dRttSumMs += rtt; dRttCount++;
   if (rtt > dRttMaxMs) dRttMaxMs = rtt;
   dAnswered[srv]++;
+  if (srv == p.first) {
+    upNote(srv, rtt);
+  } else {
+    // The other server won: it was asked at 0 (probe) or at the retry mark,
+    // and the first one hadn't answered in rtt ms (a lower bound for it).
+    uint32_t askedAt = (p.stage >= 1 && rtt >= UPSTREAM_RETRY_MS && !p.probe) ? UPSTREAM_RETRY_MS : 0;
+    upNote(srv, rtt > askedAt ? rtt - askedAt : 1);
+    upNote(p.first, rtt);
+  }
   // CNAME uncloaking: sinkhole replies that alias a blocked host.
   int newLen = sinkholeCnameReply(buf, rlen);
   if (newLen != rlen) { totalBlocked++; if (totalAllowed) totalAllowed--; rlen = newLen; }
@@ -832,9 +862,17 @@ static void sendUpstream(int slot, uint8_t* buf, int qlen, uint32_t cip, uint16_
   p.active = true;
   pendingCount++;
   if (pendingCount > dPendingPeak) dPendingPeak = pendingCount;
-  upstream.beginPacket(UPSTREAM, 53);
+  p.first = upFirst;
+  p.probe = (upSent++ % 32) == 0;
+  upstream.beginPacket(UPS[p.first], 53);
   upstream.write(buf, qlen);
   upstream.endPacket();
+  if (p.probe) {
+    p.stage = 1;  // the other server is already asked
+    upstream.beginPacket(UPS[1 - p.first], 53);
+    upstream.write(buf, qlen);
+    upstream.endPacket();
+  }
 }
 // Move queued lookups into slots as they free up, oldest first. A lookup is
 // always sent, however long it waited: if the device already asked again,
@@ -934,7 +972,8 @@ static int forwardUpstreamSync(uint8_t* pkt, int qlen) {
   uint16_t origID = (pkt[0] << 8) | pkt[1];
   uint16_t upID = (uint16_t)esp_random();
   pkt[0] = upID >> 8; pkt[1] = upID & 0xFF;  // own socket, so no clash with UDP slots
-  tcpUpstream.beginPacket(UPSTREAM, 53);
+  int tfirst = upFirst;
+  tcpUpstream.beginPacket(UPS[tfirst], 53);
   tcpUpstream.write(pkt, qlen);
   tcpUpstream.endPacket();
   static uint8_t qcopy[DNS_BUF_SIZE];
@@ -960,7 +999,7 @@ static int forwardUpstreamSync(uint8_t* pkt, int qlen) {
     if ((tries == 1 && age >= UPSTREAM_RETRY_MS) || (tries == 2 && age >= UPSTREAM_RETRY2_MS)) {
       dRetried++;
       for (int k = (tries == 1 ? 1 : 0); k < 2; k++) {
-        tcpUpstream.beginPacket(k ? UPSTREAM2 : UPSTREAM, 53);
+        tcpUpstream.beginPacket(UPS[tries == 1 ? 1 - tfirst : k], 53);
         tcpUpstream.write(qcopy, qlen);
         tcpUpstream.endPacket();
       }
@@ -1335,17 +1374,26 @@ static void handleStats() {
              ",\"patterns\":" + numPatterns +
              ",\"keyid\":\"" + BL_KEY_ID + "\"" +
              ",\"clients\":[";
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, "application/json", "");
+  web.sendContent(j);
+  j = "";
   for (int i = 0; i < numClients; i++) {
     Dev& c = clients[i]; IPAddress ip(c.ip);
     j += (i ? "," : "");
     j += "{\"ip\":\"" + ip.toString() + "\",\"mac\":\"" + macStr(c.mac) +
          "\",\"blocked\":" + c.blocked + ",\"allowed\":" + c.allowed +
          ",\"banned\":" + (c.banned ? "true" : "false") + "}";
+    if (j.length() > 1200) { web.sendContent(j); j = ""; }
   }
   j += "],\"custom\":[";
-  for (int i = 0; i < numCustom; i++) { j += (i ? "," : ""); j += "\"" + jesc(customDom[i]) + "\""; }
+  for (int i = 0; i < numCustom; i++) {
+    j += (i ? "," : ""); j += "\"" + jesc(customDom[i]) + "\"";
+    if (j.length() > 1200) { web.sendContent(j); j = ""; }
+  }
   j += "]}";
-  web.send(200, "application/json", j);
+  web.sendContent(j);
+  web.sendContent("");
 }
 
 static String fmtWhen(uint32_t up, time_t at) {
@@ -1384,6 +1432,7 @@ static void handleHealth() {
              ",\"retried\":" + dRetried + ",\"timeouts\":" + dTimeouts +
              ",\"droppedFull\":" + dDroppedFull + ",\"queued\":" + dQueued + ",\"waitPeak\":" + dWaitPeak + ",\"waiting\":" + waitCount + ",\"late\":" + dLate +
              ",\"rttAvg\":" + (dRttCount ? dRttSumMs / dRttCount : 0) + ",\"rttMax\":" + dRttMaxMs +
+             ",\"upFirst\":\"" + UPS_NAME[upFirst] + "\",\"upMs\":[" + upEwmaMs[0] + "," + upEwmaMs[1] + "]" +
              ",\"pending\":" + pendingCount + ",\"pendingPeak\":" + dPendingPeak + ",\"pendingMax\":" + MAX_PENDING +
              ",\"stalls\":" + dStalls + ",\"stallMax\":" + dStallMaxMs +
              ",\"stallWhat\":\"" + jesc(dStallMaxWhat) + "\",\"stallAt\":\"" +
@@ -1392,14 +1441,19 @@ static void handleHealth() {
              ",\"temp\":" + String(temperatureRead(), 1) +
              ",\"lastUpdate\":\"" + jesc(dLastUpdate) + "\"" +
              ",\"events\":[";
+  // Sent in pieces: one big String (and its copies while concatenating)
+  // could take 10+ KB of a heap that is already tight.
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, "application/json", "");
+  web.sendContent(j);
   for (int k = 0; k < diagEvCount; k++) {
     int i = (diagEvNext - 1 - k + DIAG_EVENTS) % DIAG_EVENTS;
-    j += (k ? "," : "");
-    j += "{\"t\":\"" + fmtWhen(diagEv[i].up, diagEv[i].at) + "\",\"m\":\"" + jesc(diagEv[i].msg) + "\"}";
+    web.sendContent(String(k ? "," : "") + "{\"t\":\"" + fmtWhen(diagEv[i].up, diagEv[i].at) +
+                    "\",\"m\":\"" + jesc(diagEv[i].msg) + "\"}");
   }
-  j += "],\"failed\":" + diagNamesJson(diagFailed, diagFailedNext, diagFailedCount);
-  j += ",\"blockedRecent\":" + diagNamesJson(diagBlocked, diagBlockedNext, diagBlockedCount) + "}";
-  web.send(200, "application/json", j);
+  web.sendContent("],\"failed\":" + diagNamesJson(diagFailed, diagFailedNext, diagFailedCount));
+  web.sendContent(",\"blockedRecent\":" + diagNamesJson(diagBlocked, diagBlockedNext, diagBlockedCount) + "}");
+  web.sendContent("");
 }
 static void handleHealthReset() {
   if (!checkAuth()) { requireAuth(); return; }
@@ -2014,12 +2068,28 @@ class DnsPumpingFile : public Stream {
 };
 
 static bool fetchBlocklistImpl(String url);
+// A TLS handshake needs ~45 KB of free RAM in one piece; with the 128 KB
+// Bloom filter loaded the board only has ~28 KB. The Bloom filter is just a
+// speed-up (lookups stay correct without it, they read flash instead), so
+// it is released for the download and loaded again afterwards.
+static void releaseBloomForTls() {
+  if (bloomFilter) { free(bloomFilter); bloomFilter = nullptr; }
+}
+static void restoreBloom() {
+  if (blocklist && !bloomFilter) {
+    loadBloomFromBlocklist(blocklist);
+    if (!bloomFilter) diagLog("Bloom filter couldn't be reloaded (RAM); lookups use flash until restart");
+  }
+}
+
 static bool fetchBlocklist(String url) {
   const char* prevTask = curTask;
   setTask("blocklist update");
   uint32_t t0 = millis();
   pinOwnDns();
+  releaseBloomForTls();
   bool ok = fetchBlocklistImpl(url);
+  restoreBloom();
   serviceTick();
   float secs = (millis() - t0) / 1000.0;
   dLastUpdate = (ok ? "ok in " : "failed after ") + String(secs, 1) + " s: " + updateStatus;
@@ -2338,8 +2408,26 @@ static int fwGet(HTTPClient& http, WiFiClientSecure& cs, String url) {
     http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
     http.collectHeaders(hk, 1);
     http.setUserAgent(fwUserAgent());
-    if (!http.begin(cs, url)) return -100;
-    int code = http.GET();
+    // The C3's first TLS handshake often fails once and then works: up to 3
+    // tries per hop (same as the blocklist download does).
+    int code = -1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+      if (attempt) {
+        http.end(); cs.stop();
+        for (int w = 0; w < 150; w++) { dnsPump(); delay(10); }
+        cs.setInsecure(); cs.setHandshakeTimeout(30);
+      }
+      if (!http.begin(cs, url)) { code = -100; continue; }
+      code = http.GET();
+      if (code >= 0) break;
+      char e[64] = {0};
+      cs.lastError(e, sizeof(e));
+      LOG("[fw] hop %d try %d: HTTP %d %s (heap %u)\n", hop, attempt + 1, code, e, (unsigned)ESP.getFreeHeap());
+    }
+    if (code < 0) {
+      http.end();
+      return code;
+    }
     if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
       String loc = http.header("Location");
       http.end();
@@ -2355,7 +2443,10 @@ static int fwGet(HTTPClient& http, WiFiClientSecure& cs, String url) {
 static bool fwGetSmall(const String& url, String& out, uint8_t* bin = nullptr, size_t* binLen = nullptr, size_t maxLen = 1024) {
   WiFiClientSecure cs; HTTPClient http;
   int code = fwGet(http, cs, url);
-  if (code != 200) { fwStatus = "download failed: HTTP " + httpErrStr(code); return false; }
+  if (code != 200) {
+    fwStatus = "download failed: HTTP " + httpErrStr(code) + " (free RAM " + String(ESP.getFreeHeap() / 1024) + " KB)";
+    return false;
+  }
   WiFiClient* st = http.getStreamPtr();
   size_t got = 0;
   uint32_t t0 = millis();
@@ -2419,6 +2510,7 @@ static bool fwCheckAndInstall(bool force) {
   const char* prevTask = curTask;
   setTask("firmware check");
   pinOwnDns();
+  releaseBloomForTls();
   bool installed = false;
   String info;
   do {
@@ -2500,7 +2592,7 @@ static bool fwCheckAndInstall(bool force) {
     diagLog("Firmware v%s installed, restarting", ver.c_str());
     installed = true;
   } while (false);
-  if (!installed) diagLog("Firmware check: %s", fwStatus.c_str());
+  if (!installed) { diagLog("Firmware check: %s", fwStatus.c_str()); restoreBloom(); }
   serviceTick();
   setTask(prevTask);
   return installed;
