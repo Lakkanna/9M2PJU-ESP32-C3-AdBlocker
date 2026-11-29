@@ -1,6 +1,6 @@
 {
-  "name": "C3 AdBlocker (Lakshya edition) - previous version",
-  "version": "1.4.0",
+  "name": "Previous: C3 AdBlocker (Lakshya edition)",
+  "version": "1.4.4",
   "new_install_prompt_erase": true,
   "builds": [
     {
