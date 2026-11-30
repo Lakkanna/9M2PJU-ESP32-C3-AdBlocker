@@ -89,7 +89,7 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.7";
+static const char* FIRMWARE_VERSION = "1.4.8";
 // CI build number (GitHub run number), so every build of the same version is
 // still "newer" for boards on the testing channel. 0 for local builds.
 #ifndef FW_BUILD
@@ -283,7 +283,8 @@ static void snapshotEvents(const char* why) {
   time_t now = timeValid() ? time(nullptr) : 0;
   if (now) { struct tm t; localtime_r(&now, &t); strftime(when, sizeof(when), "%d %b %H:%M", &t); }
   else snprintf(when, sizeof(when), "%lu min up", (unsigned long)(millis() / 60000));
-  f.printf("%s|%s\n", when, why);
+  f.printf("%s|%s, free RAM %u KB (lowest %u KB)\n", when, why,
+           (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMinFreeHeap() / 1024));
   int n = diagEvCount < LASTLOG_KEEP ? diagEvCount : LASTLOG_KEEP;
   for (int k = n - 1; k >= 0; k--) {  // oldest first
     int i = (diagEvNext - 1 - k + DIAG_EVENTS) % DIAG_EVENTS;
@@ -820,6 +821,7 @@ static uint32_t lastUpAnswerMs = 0;
 static uint16_t netTestId = 0;
 static bool netTestWaiting = false;
 static uint8_t netFails = 0;
+static bool simBlackhole = false;  // recovery test: pretend nothing answers
 
 static int findFreeSlot() {
   for (int i = 0; i < MAX_PENDING; i++) if (!pending[i].active) return i;
@@ -882,7 +884,7 @@ static bool pollUpstream(uint8_t* buf, int bufSize) {
     if (pending[i].active && pending[i].upID == replyID) { slot = i; break; }
   if (slot < 0) {
     if (netTestWaiting && replyID == netTestId) {  // our self-test probe
-      netTestWaiting = false; netFails = 0; lastUpAnswerMs = millis();
+      netTestWaiting = false; lastUpAnswerMs = millis();
       return true;
     }
     dLate++;  // too late, or the other server already answered
@@ -2794,6 +2796,38 @@ static void handleFwRollback() {
   web.send(200, "text/plain", ok ? fwStatus : "rollback: " + fwStatus);
   if (ok) { delay(200); restartWithLog("rolled back to the previous version"); }
 }
+// Recovery tests, so the self-healing can be proven on the real board:
+//   hang       main loop stops -> watchdog restart in ~2 min
+//   oom        RAM filled until < 6 KB free -> low-memory restart in ~30 s
+//   blackhole  pretend the internet and router are silent -> Wi-Fi
+//              reconnect after ~1 min, restart ~1 min later
+// Each one leaves a saved log that shows up after the restart.
+static void handleSelfTest() {
+  if (!checkAuth()) { requireAuth(); return; }
+  if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
+  String k = web.arg("kind");
+  if (k == "hang") {
+    diagLog("Recovery test: freezing the main loop (watchdog should restart in ~2 min)");
+    snapshotEvents("recovery test: hang");
+    web.send(200, "text/plain", "freezing now; the board should restart by itself within about 2 minutes");
+    delay(200);
+    setTask("recovery test: hang");
+    for (;;) { delay(1000); }  // no DNS, no watchdog feeding
+  } else if (k == "oom") {
+    diagLog("Recovery test: filling RAM (low-memory restart in ~30 s)");
+    web.send(200, "text/plain", "filling RAM; the board should restart by itself within about a minute");
+    delay(200);
+    while (ESP.getFreeHeap() > 6144) { if (!malloc(512)) break; }  // leaked on purpose
+  } else if (k == "blackhole") {
+    simBlackhole = true;
+    lastUpAnswerMs = 0;
+    diagLog("Recovery test: pretending nothing answers (reconnect ~1 min, restart ~2-3 min)");
+    web.send(200, "text/plain", "simulating a dead network; expect a Wi-Fi reconnect in about 1 minute and a restart about a minute later");
+  } else {
+    web.send(400, "text/plain", "kind must be hang, oom or blackhole");
+  }
+}
+
 static void handleFwChannel() {
   if (!checkAuth()) { requireAuth(); return; }
   if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
@@ -3132,6 +3166,7 @@ void setup() {
   web.on("/fwauto", handleFwAuto);
   web.on("/fwchannel", handleFwChannel);
   web.on("/fwrollback", handleFwRollback);
+  web.on("/selftest", handleSelfTest);
   web.on("/pause", handlePause);
   web.on("/resume", handleResume);
   web.on("/ban", handleBan);
@@ -3232,23 +3267,53 @@ static void rebindNetServices() {
 
 // Wi-Fi can end up "connected" on the board while the router no longer
 // passes its traffic: lookups stop being answered, every site fails, and the
-// 5-minute offline restart never fires. Every 2 minutes, if no upstream
-// answer arrived in the last minute, ask both resolvers for example.com.
-// Two silent rounds: reconnect Wi-Fi and re-bind sockets. Four: restart.
+// offline restart never fires. When no upstream answer arrived for 30 s,
+// probe both resolvers for example.com every 30 s. After two silent probes
+// (~1 min) check whether the router itself still answers:
+//   router answers  -> the internet line is down, not the board: wait
+//                      (restarting wouldn't help), log it once
+//   router silent   -> the board's Wi-Fi is wedged: reconnect; still silent
+//                      two probes later (~1 min more) -> restart
+// So a wedged board is back within about 2-3 minutes.
+static bool routerReachable() {
+  if (simBlackhole) return false;
+  IPAddress gw = WiFi.gatewayIP();
+  if (gw == IPAddress(0, 0, 0, 0)) return false;
+  WiFiClient t;
+  errno = 0;
+  bool ok = t.connect(gw, 80, 2000);  // the router's own web page
+  int e = errno;
+  t.stop();
+  // A refused connection still proves the router answered (some routers
+  // keep port 80 closed); only silence means the link is gone.
+  return ok || e == ECONNREFUSED || e == ECONNRESET;
+}
 static void netSelfTest() {
   static uint32_t lastNetTestMs = 0;
+  static bool ispDownLogged = false;
   uint32_t now = millis();
-  if (now - lastNetTestMs < 120000UL) return;
+  if (now - lastNetTestMs < 30000UL) return;
   lastNetTestMs = now;
   if (WiFi.status() != WL_CONNECTED) return;  // the offline restart covers this
+  if (!simBlackhole && now - lastUpAnswerMs < 30000UL) {  // real lookups are being answered
+    if (netFails >= 2) diagLog("Self-test: internet answers again");
+    netFails = 0; netTestWaiting = false; ispDownLogged = false;
+    return;
+  }
   if (netTestWaiting) {
     netTestWaiting = false;
-    if (now - lastUpAnswerMs > 120000UL) {
-      netFails++;
-      diagLog("Self-test: no answer from the internet (%u in a row)", (unsigned)netFails);
-      if (netFails == 2) {
+    netFails++;
+    if (netFails >= 2) {
+      setTask("network check");
+      bool router = routerReachable();
+      serviceTick();
+      setTask("running");
+      if (router) {
+        if (!ispDownLogged) { diagLog("Self-test: router answers but the internet doesn't (internet line down?)"); ispDownLogged = true; }
+        netFails = 2;  // keep watching, no action
+      } else if (netFails == 2) {
+        diagLog("Self-test: router not reachable, reconnecting Wi-Fi");
         setTask("Wi-Fi self-heal");
-        diagLog("Self-test: reconnecting Wi-Fi");
         WiFi.disconnect();
         delay(200);
         connectWiFi();
@@ -3256,16 +3321,15 @@ static void netSelfTest() {
         serviceTick();
         setTask("running");
       } else if (netFails >= 4) {
-        restartWithLog("internet unreachable for ~8 min (self-test)");
+        restartWithLog("router not reachable after a Wi-Fi reconnect (self-test)");
       }
     }
   }
-  if (now - lastUpAnswerMs < 60000UL) { netFails = 0; return; }  // real lookups are being answered
   uint8_t q[29] = {0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
                    7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1};
   netTestId = newUpstreamId();
   q[0] = netTestId >> 8; q[1] = netTestId & 0xFF;
-  for (int k = 0; k < 2; k++) {
+  for (int k = 0; k < 2 && !simBlackhole; k++) {
     upstream.beginPacket(UPS[k], 53);
     upstream.write(q, sizeof(q));
     upstream.endPacket();
@@ -3311,6 +3375,16 @@ void loop() {
     rtcUptimeS = millis() / 1000;
     fwTrialTick();
     netSelfTest();
+    // Out of memory, the Wi-Fi stack and sockets start failing quietly (the
+    // board looks alive but answers nothing). Under 8 KB free for 30 s in a
+    // row: save the log and restart. Short dips (downloads) are ignored.
+    static uint32_t lowMemSince = 0;
+    if (ESP.getFreeHeap() < 8192) {
+      if (!lowMemSince) { lowMemSince = millis(); diagLog("Free RAM low: %u bytes", (unsigned)ESP.getFreeHeap()); }
+      else if (millis() - lowMemSince > 30000UL) restartWithLog("free RAM under 8 KB for 30 s");
+    } else {
+      lowMemSince = 0;
+    }
     static uint32_t lastSnapMs = 0, lastSnapTotal = 0;
     if (millis() - lastSnapMs >= 600000UL && diagEvTotal != lastSnapTotal) {
       lastSnapMs = millis(); lastSnapTotal = diagEvTotal;
@@ -3350,13 +3424,14 @@ void loop() {
     dWifiDownSinceMs = 0;
     rebindNetServices();  // sockets + mDNS go deaf across an outage
   }
-  // A radio that stays offline ~5 min is usually wedged: restart cleanly.
+  // A radio that stays offline ~2 min is usually wedged (a rebooting router
+  // is back within that time, and the core reconnects on its own before).
   {
     static uint32_t offlineSince = 0;
     if (WiFi.status() == WL_CONNECTED) offlineSince = 0;
     else if (!offlineSince) offlineSince = millis();
-    else if (millis() - offlineSince > 300000UL) {
-      restartWithLog("no Wi-Fi for 5 min, recovering the radio");
+    else if (millis() - offlineSince > 120000UL) {
+      restartWithLog("no Wi-Fi for 2 min, recovering the radio");
     }
   }
 
