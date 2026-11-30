@@ -33,6 +33,12 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.7**: self-healing. A 2-minute watchdog restarts a hung board; a
+  network self-test (example.com to both resolvers when no lookup was
+  answered for a minute) reconnects Wi-Fi after two silent rounds and
+  restarts after four; the Health event log is saved to flash every 10 min
+  and before every restart the board decides on, and shown again after the
+  next start (survives power cuts and hangs).
 - **v1.4.6**: logs the running version, build and channel at start-up
   (serial and Health). Dashboard buttons show a spinner and all action
   buttons are disabled while a request is waiting; the same request is never
