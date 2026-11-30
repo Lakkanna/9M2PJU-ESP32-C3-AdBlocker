@@ -1,7 +1,7 @@
-commit: dbde11689446681b2a8e18f49f13d3b06b95e485
+commit: 7c666f336be60f717d1ce4a7d69befec772f0b4e
 ref:    refs/heads/main
 result: success
-date:   Sun Nov 29 14:09:18 UTC 2026
+date:   Mon Nov 30 05:19:12 UTC 2026
 ----- last 120 lines of build log -----
 |-- HTTPClient @ 2.0.0
 |-- LittleFS @ 2.0.0
@@ -51,20 +51,20 @@ Compiling .pio/build/c3-single/lib1ce/WebServer/Parsing.cpp.o
 Archiving .pio/build/c3-single/lib7aa/libFS.a
 Indexing .pio/build/c3-single/lib7aa/libFS.a
 Compiling .pio/build/c3-single/lib1ce/WebServer/WebServer.cpp.o
-Archiving .pio/build/c3-single/lib620/libLittleFS.a
-Indexing .pio/build/c3-single/lib620/libLittleFS.a
-Compiling .pio/build/c3-single/lib1ce/WebServer/detail/mimetable.cpp.o
-Compiling .pio/build/c3-single/FrameworkArduino/Esp.cpp.o
 Archiving .pio/build/c3-single/lib67b/libHTTPClient.a
 Indexing .pio/build/c3-single/lib67b/libHTTPClient.a
+Compiling .pio/build/c3-single/lib1ce/WebServer/detail/mimetable.cpp.o
+Archiving .pio/build/c3-single/lib620/libLittleFS.a
+Indexing .pio/build/c3-single/lib620/libLittleFS.a
+Compiling .pio/build/c3-single/FrameworkArduino/Esp.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FirmwareMSC.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FunctionalInterrupt.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/HWCDC.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/HardwareSerial.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/IPAddress.cpp.o
+Compiling .pio/build/c3-single/FrameworkArduino/IPv6Address.cpp.o
 Archiving .pio/build/c3-single/lib1ce/libWebServer.a
 Indexing .pio/build/c3-single/lib1ce/libWebServer.a
-Compiling .pio/build/c3-single/FrameworkArduino/IPv6Address.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/MD5Builder.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/Print.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/Stream.cpp.o
@@ -110,16 +110,16 @@ Linking .pio/build/c3-single/firmware.elf
 Retrieving maximum program size .pio/build/c3-single/firmware.elf
 Checking size .pio/build/c3-single/firmware.elf
 Advanced Memory Usage is available via "PlatformIO Home > Project Inspect"
-RAM:   [==        ]  23.7% (used 77604 bytes from 327680 bytes)
-Flash: [========  ]  84.5% (used 1107432 bytes from 1310720 bytes)
+RAM:   [==        ]  23.7% (used 77636 bytes from 327680 bytes)
+Flash: [========  ]  84.6% (used 1109338 bytes from 1310720 bytes)
 Building .pio/build/c3-single/firmware.bin
 esptool.py v4.11.0
 Creating esp32c3 image...
 Merged 2 ELF sections
 Successfully created esp32c3 image.
-========================= [SUCCESS] Took 12.55 seconds =========================
+========================= [SUCCESS] Took 12.75 seconds =========================
 
 Environment    Status    Duration
 -------------  --------  ------------
-c3-single      SUCCESS   00:00:12.549
-========================= 1 succeeded in 00:00:12.549 =========================
+c3-single      SUCCESS   00:00:12.749
+========================= 1 succeeded in 00:00:12.749 =========================
