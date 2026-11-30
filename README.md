@@ -33,6 +33,12 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.9**: memory headroom. The Bloom filter is folded from 128 KB to
+  64 KB in RAM (exact, no missed blocks; more lookups read flash), the
+  dashboard page is sent gzipped (28 KB -> 9 KB, `tools/gzip_dashboard.py`
+  runs before each build). Tests showed ~28 KB free normally and 1.2 KB
+  after six parallel page loads. A firmware on trial is now also confirmed
+  by the board's own self-test answer.
 - **v1.4.8**: faster recovery. Self-test probes every 30 s once lookups stop
   being answered; after ~1 min it checks the router itself: router answering
   means the internet line is down (logged, no action), router silent means

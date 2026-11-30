@@ -56,6 +56,7 @@
 #include "mbedtls/version.h"
 #include "secrets.h"
 #include "dashboard_html.h"
+#include "dashboard_gz.h"
 #include "blocklist_pubkey.h"
 #include "firmware_pubkey.h"
 #include "esp_ota_ops.h"
@@ -89,7 +90,7 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.8";
+static const char* FIRMWARE_VERSION = "1.4.9";
 // CI build number (GitHub run number), so every build of the same version is
 // still "newer" for boards on the testing channel. 0 for local builds.
 #ifndef FW_BUILD
@@ -366,7 +367,7 @@ static bool inUpdateWindow();
 extern bool fwAutoUpdate, fwBeta;
 extern String fwStatus, fwAvailable;
 WebServer web(80);
-static const char* COLLECTED_HEADERS[] = {"Authorization", "If-None-Match", "Origin", "Referer", "X-CSRF-Token"};
+static const char* COLLECTED_HEADERS[] = {"Authorization", "If-None-Match", "Origin", "Referer", "X-CSRF-Token", "Accept-Encoding"};
 String updateUrl, updateStatus = "never";
 uint32_t updateIntervalH = 24, lastCheckMs = 0;
 bool autoUpdate = true;      // off = list only changes by "Fetch now" or upload
@@ -398,6 +399,7 @@ uint32_t hashTableOffset = 0;       // offset in file where sorted hashes begin
 
 uint8_t* bloomFilter = nullptr;     // malloc'd RAM bloom filter
 uint32_t bloomBits = 0;
+static const size_t BLOOM_RAM_MAX = 65536;  // RAM for the Bloom filter (folded down to this)
 uint8_t bloomK = 0;
 
 // ---- bloom observability (feet on the ground) ----
@@ -1387,7 +1389,15 @@ static void handleRoot() {
   if (web.header("If-None-Match") == DASHBOARD_ETAG) { web.send(304); return; }
   web.sendHeader("Cache-Control", "max-age=3600");
   web.sendHeader("ETag", DASHBOARD_ETAG);
-  web.send_P(200, "text/html", PAGE);
+  // Compressed page: a quarter of the bytes, so each dashboard load holds
+  // far less memory while it is being sent (parallel loads nearly ran the
+  // board out of RAM).
+  if (web.header("Accept-Encoding").indexOf("gzip") >= 0) {
+    web.sendHeader("Content-Encoding", "gzip");
+    web.send_P(200, "text/html", (const char*)PAGE_GZ, PAGE_GZ_LEN);
+  } else {
+    web.send_P(200, "text/html", PAGE);
+  }
 }
 
 // ---- blocklist signature state (verified in the signature section below) ----
@@ -1679,13 +1689,32 @@ static void loadBloomFromBlocklist(File& f) {
   bloomChecks = 0; bloomMisses = 0; flashChecks = 0;
   bloomFprTheory = bloomTheoryFpr(numHashes, bloomBits, bloomK);
   if (bloomBits > 0 && bloomK > 0) {
-    bloomFilter = (uint8_t*)malloc(bloomBytes);
-    if (bloomFilter) {
-      if (f.read(bloomFilter, bloomBytes) != bloomBytes) {
+    // Fold the on-disk filter to at most BLOOM_RAM_MAX bytes: OR the halves
+    // together and look positions up modulo the smaller size. Exact for an
+    // even bit count (a position mod bits, mod bits/2, = position mod
+    // bits/2); costs some more false "maybe" answers, i.e. a few extra flash
+    // reads, and frees 64 KB of the C3's RAM (28 KB was all it had spare).
+    uint32_t fold = 1;
+    while ((bloomBytes / fold) > BLOOM_RAM_MAX && (bb % (fold * 16)) == 0) fold *= 2;
+    size_t ramBytes = bloomBytes / fold;
+    bloomFilter = (uint8_t*)malloc(ramBytes);
+    bool ok = bloomFilter && f.read(bloomFilter, ramBytes) == ramBytes;
+    for (uint32_t part = 1; ok && part < fold; part++) {
+      uint8_t chunk[256];
+      for (size_t off = 0; ok && off < ramBytes; off += sizeof(chunk)) {
+        size_t n = min(sizeof(chunk), ramBytes - off);
+        if (f.read(chunk, n) != n) { ok = false; break; }
+        for (size_t i = 0; i < n; i++) bloomFilter[off + i] |= chunk[i];
+      }
+    }
+    if (bloomFilter && ok) {
+      bloomBits = bb / fold;
+      bloomFprTheory = bloomTheoryFpr(numHashes, bloomBits, bloomK);
+      if (fold > 1) LOG("[bl] bloom folded %ux: %u KB in RAM\n", (unsigned)fold, (unsigned)(ramBytes / 1024));
+    } else if (bloomFilter) {
         LOGN("[bl] bloom short read — running without bloom");
         free(bloomFilter); bloomFilter = nullptr;
         bloomBits = 0; bloomK = 0;
-      }
     } else {
       LOGN("[bl] bloom malloc failed — running without bloom (lookups still correct)");
       bloomBits = 0; bloomK = 0;
@@ -2659,7 +2688,11 @@ static void fwTrialBoot() {
 static void fwTrialTick() {
   if (!fwTrial) return;
   uint32_t age = millis() - fwTrialStartMs;
-  if (WiFi.status() == WL_CONNECTED && age > 120000UL && (dAnswered[0] + dAnswered[1]) > 0) {
+  // Working = on Wi-Fi for 2 min and the internet answered at least once:
+  // a device's lookup, or the board's own self-test probe (so a board that
+  // nobody uses yet, e.g. router DNS not pointed at it, still confirms).
+  if (WiFi.status() == WL_CONNECTED && age > 120000UL &&
+      ((dAnswered[0] + dAnswered[1]) > 0 || lastUpAnswerMs != 0)) {
     LittleFS.remove("/fwtrial.cfg");
     fwTrial = false;
     diagLog("Firmware v%s build %d confirmed working", FIRMWARE_VERSION, FW_BUILD);
