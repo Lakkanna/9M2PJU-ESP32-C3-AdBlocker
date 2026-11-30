@@ -33,6 +33,14 @@ using **~180 KB of RAM** (including the 128 KB Bloom filter).
 ## What's new in this version
 
 ### Recent releases
+- **v1.4.8**: faster recovery. Self-test probes every 30 s once lookups stop
+  being answered; after ~1 min it checks the router itself: router answering
+  means the internet line is down (logged, no action), router silent means
+  the board's Wi-Fi is wedged (reconnect, restart ~1 min later if still
+  silent). Offline restart after 2 min instead of 5. Restart after 30 s
+  under 8 KB free RAM. Health has three recovery tests (dead network, out of
+  memory, frozen board) to prove each path on the real board; the saved log
+  now records free RAM.
 - **v1.4.7**: self-healing. A 2-minute watchdog restarts a hung board; a
   network self-test (example.com to both resolvers when no lookup was
   answered for a minute) reconnects Wi-Fi after two silent rounds and

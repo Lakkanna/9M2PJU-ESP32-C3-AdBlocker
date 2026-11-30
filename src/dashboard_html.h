@@ -110,6 +110,14 @@ footer a{color:#58a6ff;text-decoration:none}footer a:hover{text-decoration:under
     <div class=loglist id=hfail></div>
     <div style="font-weight:600;font-size:11px;color:#8b949e;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">Recently blocked</div>
     <div class=loglist id=hblk></div>
+    <details style="margin:10px 0"><summary style="cursor:pointer;color:#8b949e;font-size:13px">Recovery tests (prove the board heals itself)</summary>
+      <div class=row style="margin-top:8px">
+        <button onclick="recTest('blackhole')">Dead network</button>
+        <button onclick="recTest('oom')">Out of memory</button>
+        <button onclick="recTest('hang')">Frozen board</button>
+      </div>
+      <div class=hint id=rectest>Each test breaks the board on purpose. It should come back by itself within 1-3 minutes (blocking stops meanwhile), and Health then shows a "log saved" block explaining what happened.</div>
+    </details>
     <div class=hint>Google and YouTube names are shown in <span class=hl>orange</span>. When a site misbehaves, open this panel right away, or tap <b>Download report</b> and share it.</div>
   </div>
 
@@ -303,6 +311,7 @@ function pauseBlock(s){fetch('/pause?s='+s,{headers:H()}).then(load)}
 function resumeBlock(){fetch('/resume',{headers:H()}).then(load)}
 function toggleFwAuto(){fetch('/fwauto',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
 function setChannel(){fetch('/fwchannel?c='+fwch.value,{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t})}
+function recTest(k){if(!confirm('Run the "'+k+'" recovery test? Blocking stops until the board recovers (1-3 minutes).'))return;fetch('/selftest?kind='+k,{headers:H()}).then(r=>r.text()).then(t=>{rectest.textContent=t}).catch(()=>{rectest.textContent='test started; the board is recovering...'})}
 function fwRollback(){if(!confirm('Install the previous released version on this board? It restarts afterwards. Settings stay.'))return;busy(1);fwinfo.textContent='rolling back... (about a minute, the board restarts)';fetch('/fwrollback',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;busy(0)}).catch(()=>{fwinfo.textContent='board is restarting with the previous version... this page reconnects by itself';setTimeout(()=>busy(0),20000)})}
 function fwCheck(){busy(1);fwinfo.textContent='checking... (if a new version installs, the board restarts in about a minute)';fetch('/fwcheck',{headers:H()}).then(r=>r.text()).then(t=>{fwinfo.textContent=t;busy(0)}).catch(()=>{fwinfo.textContent='board is restarting with the new firmware... this page reconnects by itself';setTimeout(()=>busy(0),20000)})}
 function toggleSigReq(){fetch('/sigrequire',{headers:H()}).then(r=>r.text()).then(t=>{alert(t);load()})}
