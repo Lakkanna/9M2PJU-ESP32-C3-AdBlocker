@@ -1,7 +1,7 @@
-commit: b84bcd88dea02bb77d1707c5e3e95d0eeaded66c
+commit: c4fe023288bb23d6791b5cfe1cefb563171121bb
 ref:    refs/heads/main
 result: success
-date:   Mon Nov 30 13:37:57 UTC 2026
+date:   Mon Nov 30 15:21:01 UTC 2026
 ----- last 120 lines of build log -----
 |-- HTTPClient @ 2.0.0
 |-- LittleFS @ 2.0.0
@@ -36,9 +36,9 @@ Archiving .pio/build/c3-single/lib989/libWiFi.a
 Indexing .pio/build/c3-single/lib989/libWiFi.a
 Compiling .pio/build/c3-single/lib552/WiFiClientSecure/WiFiClientSecure.cpp.o
 Compiling .pio/build/c3-single/lib552/WiFiClientSecure/esp_crt_bundle.c.o
-Compiling .pio/build/c3-single/lib552/WiFiClientSecure/ssl_client.cpp.o
 Archiving .pio/build/c3-single/lib4b6/libESPmDNS.a
 Indexing .pio/build/c3-single/lib4b6/libESPmDNS.a
+Compiling .pio/build/c3-single/lib552/WiFiClientSecure/ssl_client.cpp.o
 Compiling .pio/build/c3-single/lib67b/HTTPClient/HTTPClient.cpp.o
 Archiving .pio/build/c3-single/lib134/libArduinoOTA.a
 Indexing .pio/build/c3-single/lib134/libArduinoOTA.a
@@ -53,9 +53,9 @@ Indexing .pio/build/c3-single/lib7aa/libFS.a
 Compiling .pio/build/c3-single/lib1ce/WebServer/WebServer.cpp.o
 Archiving .pio/build/c3-single/lib620/libLittleFS.a
 Indexing .pio/build/c3-single/lib620/libLittleFS.a
-Compiling .pio/build/c3-single/lib1ce/WebServer/detail/mimetable.cpp.o
 Archiving .pio/build/c3-single/lib67b/libHTTPClient.a
 Indexing .pio/build/c3-single/lib67b/libHTTPClient.a
+Compiling .pio/build/c3-single/lib1ce/WebServer/detail/mimetable.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/Esp.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FirmwareMSC.cpp.o
 Compiling .pio/build/c3-single/FrameworkArduino/FunctionalInterrupt.cpp.o
@@ -110,16 +110,16 @@ Linking .pio/build/c3-single/firmware.elf
 Retrieving maximum program size .pio/build/c3-single/firmware.elf
 Checking size .pio/build/c3-single/firmware.elf
 Advanced Memory Usage is available via "PlatformIO Home > Project Inspect"
-RAM:   [==        ]  23.7% (used 77644 bytes from 327680 bytes)
-Flash: [========  ]  84.8% (used 1112028 bytes from 1310720 bytes)
+RAM:   [==        ]  23.7% (used 77652 bytes from 327680 bytes)
+Flash: [========= ]  85.6% (used 1122016 bytes from 1310720 bytes)
 Building .pio/build/c3-single/firmware.bin
 esptool.py v4.11.0
 Creating esp32c3 image...
 Merged 2 ELF sections
 Successfully created esp32c3 image.
-========================= [SUCCESS] Took 11.63 seconds =========================
+========================= [SUCCESS] Took 12.98 seconds =========================
 
 Environment    Status    Duration
 -------------  --------  ------------
-c3-single      SUCCESS   00:00:11.627
-========================= 1 succeeded in 00:00:11.627 =========================
+c3-single      SUCCESS   00:00:12.982
+========================= 1 succeeded in 00:00:12.982 =========================
