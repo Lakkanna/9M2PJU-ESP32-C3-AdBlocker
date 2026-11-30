@@ -59,6 +59,7 @@
 #include "blocklist_pubkey.h"
 #include "firmware_pubkey.h"
 #include "esp_ota_ops.h"
+#include "esp_task_wdt.h"
 #include "lwip/sockets.h"
 #include <errno.h>
 
@@ -88,7 +89,7 @@ static const uint32_t UPSTREAM_RETRY2_MS = 2000;   // still nothing -> ask both 
 static const uint32_t UPSTREAM_TIMEOUT_MS = 5000;  // only then give up on it
 static const uint32_t HEAP_FLOOR = 24000;          // keep this much RAM free for Wi-Fi/TLS
 static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;  // only fetch when DNS idle this long
-static const char* FIRMWARE_VERSION = "1.4.6";
+static const char* FIRMWARE_VERSION = "1.4.7";
 // CI build number (GitHub run number), so every build of the same version is
 // still "newer" for boards on the testing channel. 0 for local builds.
 #ifndef FW_BUILD
@@ -165,6 +166,7 @@ struct DiagEvent { uint32_t up; time_t at; char msg[64]; };
 struct DiagName { uint32_t up; time_t at; uint32_t ip; char name[52]; };
 static DiagEvent diagEv[DIAG_EVENTS];
 static int diagEvNext = 0, diagEvCount = 0;
+static uint32_t diagEvTotal = 0;
 static DiagName diagBlocked[DIAG_NAMES], diagFailed[DIAG_NAMES];
 static int diagBlockedNext = 0, diagBlockedCount = 0, diagFailedNext = 0, diagFailedCount = 0;
 
@@ -204,6 +206,7 @@ static void diagLog(const char* fmt, ...) {
   e.at = timeValid() ? time(nullptr) : 0;
   diagEvNext = (diagEvNext + 1) % DIAG_EVENTS;
   if (diagEvCount < DIAG_EVENTS) diagEvCount++;
+  diagEvTotal++;
   LOG("[health] %s\n", e.msg);
 }
 
@@ -229,7 +232,9 @@ static void setTask(const char* t) {
 
 // Call whenever DNS gets serviced. A long gap since the previous call means
 // queries sat unanswered (and some were dropped) while curTask ran.
+static bool wdtOn = false;
 static void serviceTick() {
+  if (wdtOn) esp_task_wdt_reset();
   uint32_t now = millis();
   uint32_t gap = now - lastServiceMs;
   if (lastServiceMs && gap >= STALL_COUNT_MS) {
@@ -266,7 +271,53 @@ static const char* wifiReasonStr(uint8_t r) {
   }
 }
 
+// The event log lives in RAM, so a power cut or a hang used to erase it.
+// It is copied to flash (/lastlog.txt) every 10 minutes when something new
+// happened, and right before any restart the board decides on itself, then
+// shown again after the next start. A few small writes a day: no wear concern.
+static const int LASTLOG_KEEP = 15;
+static void snapshotEvents(const char* why) {
+  File f = LittleFS.open("/lastlog.txt", "w");
+  if (!f) return;
+  char when[24];
+  time_t now = timeValid() ? time(nullptr) : 0;
+  if (now) { struct tm t; localtime_r(&now, &t); strftime(when, sizeof(when), "%d %b %H:%M", &t); }
+  else snprintf(when, sizeof(when), "%lu min up", (unsigned long)(millis() / 60000));
+  f.printf("%s|%s\n", when, why);
+  int n = diagEvCount < LASTLOG_KEEP ? diagEvCount : LASTLOG_KEEP;
+  for (int k = n - 1; k >= 0; k--) {  // oldest first
+    int i = (diagEvNext - 1 - k + DIAG_EVENTS) % DIAG_EVENTS;
+    char t[24];
+    if (diagEv[i].at) { struct tm tm; localtime_r(&diagEv[i].at, &tm); strftime(t, sizeof(t), "%d %b %H:%M:%S", &tm); }
+    else snprintf(t, sizeof(t), "%lus up", (unsigned long)diagEv[i].up);
+    f.printf("%s|%s\n", t, diagEv[i].msg);
+  }
+  f.close();
+}
+static void showPreviousLog() {
+  File f = LittleFS.open("/lastlog.txt", "r");
+  if (!f) return;
+  String head = f.readStringUntil('\n'); head.trim();
+  int bar = head.indexOf('|');
+  diagLog("--- log saved %s (%s) ---", head.substring(0, bar).c_str(), head.substring(bar + 1).c_str());
+  while (f.available()) {
+    String l = f.readStringUntil('\n'); l.trim();
+    if (!l.length()) continue;
+    int b = l.indexOf('|');
+    diagLog("[%s] %s", l.substring(0, b).c_str(), l.substring(b + 1).c_str());
+  }
+  f.close();
+  diagLog("--- end of saved log ---");
+}
+static void restartWithLog(const char* why) {
+  diagLog("Restarting: %s", why);
+  snapshotEvents(why);
+  delay(300);
+  ESP.restart();
+}
+
 static void diagBoot() {
+  showPreviousLog();
   esp_reset_reason_t r = esp_reset_reason();
   dResetReason = resetReasonStr(r);
   if (rtcMagic == RTC_MAGIC && r != ESP_RST_POWERON) {
@@ -764,6 +815,12 @@ static void upNote(int srv, uint32_t ms) {
   }
 }
 
+// Network self-test state (see netSelfTest()).
+static uint32_t lastUpAnswerMs = 0;
+static uint16_t netTestId = 0;
+static bool netTestWaiting = false;
+static uint8_t netFails = 0;
+
 static int findFreeSlot() {
   for (int i = 0; i < MAX_PENDING; i++) if (!pending[i].active) return i;
   return -1;
@@ -823,7 +880,15 @@ static bool pollUpstream(uint8_t* buf, int bufSize) {
   int slot = -1;
   for (int i = 0; i < MAX_PENDING; i++)
     if (pending[i].active && pending[i].upID == replyID) { slot = i; break; }
-  if (slot < 0) { dLate++; return true; }  // too late, or the other server already answered
+  if (slot < 0) {
+    if (netTestWaiting && replyID == netTestId) {  // our self-test probe
+      netTestWaiting = false; netFails = 0; lastUpAnswerMs = millis();
+      return true;
+    }
+    dLate++;  // too late, or the other server already answered
+    return true;
+  }
+  lastUpAnswerMs = millis();
   Pending& p = pending[slot];
   uint32_t rtt = millis() - p.sentMs;
   dRttSumMs += rtt; dRttCount++;
@@ -2384,7 +2449,7 @@ static void handleFwUpdateDone() {
   bool ok = !Update.hasError();
   String msg = ok ? "ok, rebooting" : ("firmware update failed (error " + String(Update.getError()) + ")");
   web.send(ok ? 200 : 500, "text/plain", msg);
-  if (ok) { delay(300); ESP.restart(); }
+  if (ok) restartWithLog("firmware uploaded from the dashboard");
 }
 static void handleFwUpload() {
   HTTPUpload& u = web.upload();
@@ -2568,6 +2633,8 @@ static void fwRollback(const char* why) {
   LittleFS.remove("/fwtrial.cfg");
   LOG("[fw] rolling back (%s)\n", why);
   if (next) esp_ota_set_boot_partition(next);
+  diagLog("Switching back to the previous firmware: %s", why);
+  snapshotEvents(why);
   delay(200);
   ESP.restart();
 }
@@ -2714,7 +2781,7 @@ static void handleFwCheck() {
   if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
   bool ok = fwCheckAndInstall(true);
   web.send(200, "text/plain", fwStatus);
-  if (ok) { delay(500); ESP.restart(); }
+  if (ok) { delay(200); restartWithLog("firmware update installed (Check now)"); }
 }
 // Install the previous stable version (firmware-prev), even though older.
 static void handleFwRollback() {
@@ -2725,7 +2792,7 @@ static void handleFwRollback() {
   fwRelOverride = "";
   if (ok) diagLog("Rolled back to the previous version on request");
   web.send(200, "text/plain", ok ? fwStatus : "rollback: " + fwStatus);
-  if (ok) { delay(500); ESP.restart(); }
+  if (ok) { delay(200); restartWithLog("rolled back to the previous version"); }
 }
 static void handleFwChannel() {
   if (!checkAuth()) { requireAuth(); return; }
@@ -3131,6 +3198,12 @@ void setup() {
   LOGN("DNS :53 (UDP+TCP) + dashboard :80 + OTA up");
   setTask("running");
   lastServiceMs = millis();
+  // Watchdog: if the main loop stops being serviced for 2 minutes (a hang),
+  // the chip restarts and the next start logs what it was doing then.
+#if ESP_IDF_VERSION_MAJOR < 5
+  esp_task_wdt_init(120, true);
+  if (esp_task_wdt_add(NULL) == ESP_OK) wdtOn = true;
+#endif
   // The clean (re)associate at boot fires one disconnect event: not a drop.
   dWifiDrops = 0; dWifiDropFlag = false; dWifiDownSinceMs = 0;
 }
@@ -3155,6 +3228,49 @@ static void rebindNetServices() {
   // answered by the device's own retry instead of waiting out the timeout.
   for (int i = 0; i < MAX_PENDING; i++) pending[i].active = false;
   pendingCount = 0;
+}
+
+// Wi-Fi can end up "connected" on the board while the router no longer
+// passes its traffic: lookups stop being answered, every site fails, and the
+// 5-minute offline restart never fires. Every 2 minutes, if no upstream
+// answer arrived in the last minute, ask both resolvers for example.com.
+// Two silent rounds: reconnect Wi-Fi and re-bind sockets. Four: restart.
+static void netSelfTest() {
+  static uint32_t lastNetTestMs = 0;
+  uint32_t now = millis();
+  if (now - lastNetTestMs < 120000UL) return;
+  lastNetTestMs = now;
+  if (WiFi.status() != WL_CONNECTED) return;  // the offline restart covers this
+  if (netTestWaiting) {
+    netTestWaiting = false;
+    if (now - lastUpAnswerMs > 120000UL) {
+      netFails++;
+      diagLog("Self-test: no answer from the internet (%u in a row)", (unsigned)netFails);
+      if (netFails == 2) {
+        setTask("Wi-Fi self-heal");
+        diagLog("Self-test: reconnecting Wi-Fi");
+        WiFi.disconnect();
+        delay(200);
+        connectWiFi();
+        rebindNetServices();
+        serviceTick();
+        setTask("running");
+      } else if (netFails >= 4) {
+        restartWithLog("internet unreachable for ~8 min (self-test)");
+      }
+    }
+  }
+  if (now - lastUpAnswerMs < 60000UL) { netFails = 0; return; }  // real lookups are being answered
+  uint8_t q[29] = {0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+                   7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1};
+  netTestId = newUpstreamId();
+  q[0] = netTestId >> 8; q[1] = netTestId & 0xFF;
+  for (int k = 0; k < 2; k++) {
+    upstream.beginPacket(UPS[k], 53);
+    upstream.write(q, sizeof(q));
+    upstream.endPacket();
+  }
+  netTestWaiting = true;
 }
 
 static bool inNightWindow() {
@@ -3194,6 +3310,12 @@ void loop() {
     lastSecMs = millis();
     rtcUptimeS = millis() / 1000;
     fwTrialTick();
+    netSelfTest();
+    static uint32_t lastSnapMs = 0, lastSnapTotal = 0;
+    if (millis() - lastSnapMs >= 600000UL && diagEvTotal != lastSnapTotal) {
+      lastSnapMs = millis(); lastSnapTotal = diagEvTotal;
+      snapshotEvents("periodic");
+    }
     if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) {
       blockingOn = true; resumeAt = 0;
       diagLog("Blocking resumed (pause ended)");
@@ -3203,10 +3325,8 @@ void loop() {
     static uint8_t bootHeldS = 0;
     if (digitalRead(9) == LOW) {
       if (++bootHeldS >= 5) {
-        diagLog("BOOT held 5 s: forgetting Wi-Fi");
         LittleFS.remove("/wifi.cfg");
-        delay(300);
-        ESP.restart();
+        restartWithLog("BOOT held 5 s: forgot Wi-Fi");
       }
     } else {
       bootHeldS = 0;
@@ -3236,9 +3356,7 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED) offlineSince = 0;
     else if (!offlineSince) offlineSince = millis();
     else if (millis() - offlineSince > 300000UL) {
-      diagLog("No Wi-Fi for 5 min, restarting to recover the radio");
-      delay(300);
-      ESP.restart();
+      restartWithLog("no Wi-Fi for 5 min, recovering the radio");
     }
   }
 
@@ -3287,7 +3405,7 @@ void loop() {
     bool due = lastFwCheckMs == 0 ? now > 900000UL : (now - lastFwCheckMs) >= 20UL * 3600000UL;
     if (due && inNightWindow() && (now - lastDnsActivityMs) >= REMOTE_FETCH_IDLE_MS) {
       lastFwCheckMs = now;
-      if (fwCheckAndInstall(false)) { delay(500); ESP.restart(); }
+      if (fwCheckAndInstall(false)) restartWithLog("nightly firmware update installed");
     }
   }
 #endif
